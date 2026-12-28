@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Event::VisRejected { vis, reason, detail } => println!("VIS={vis} を拒否: {reason} [{detail}]"),
-                Event::LeaderDetected => {}
+                Event::LeaderDetected | Event::Sweep { .. } => {}
             }
         }
     }
