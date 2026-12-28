@@ -1,0 +1,39 @@
+{
+  "save_dir": "C:\\Users\\user\\Rust\\sstv\\received",
+  "image_format": "png",
+  "template_dir": "C:\\Users\\user\\Rust\\sstv\\templates",
+  "text_history": [
+    [
+      "CQ SSTV",
+      "JH0JZG",
+      "A Happy New Year",
+      "GOAT",
+      "hell0"
+    ],
+    [
+      "JH0JZG"
+    ],
+    [
+      "2027"
+    ],
+    [
+      "JH0JZG"
+    ]
+  ],
+  "denoise": true,
+  "save_audio": false,
+  "dsp": {
+    "dc": true,
+    "dc_amt": 0.47457626,
+    "lms": true,
+    "lms_amt": 0.5,
+    "vis_soft": true,
+    "vis_amt": 0.5,
+    "pll_adapt": true,
+    "pll_amt": 0.5046296,
+    "avg": true,
+    "avg_amt": 0.5,
+    "fo": true,
+    "fo_amt": 0.5046296
+  }
+}

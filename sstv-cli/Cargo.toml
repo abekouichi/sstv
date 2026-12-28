@@ -1,0 +1,9 @@
+[package]
+name = "sstv-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sstv-core = { path = "../sstv-core" }
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,12 @@
+[workspace]
+members = ["sstv-core", "sstv-cli", "sstv-app"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+
+# target/ の容量削減: 依存クレートのデバッグ情報は付けない。
+# 自分のクレート(sstv-core / sstv-cli / sstv-app)は既定のまま付くので、
+# スタックトレース(ファイル名・行番号)やデバッガは今までどおり使える。
+[profile.dev.package."*"]
+debug = false

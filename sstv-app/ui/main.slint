@@ -1,0 +1,1242 @@
+import { Button, ComboBox, LineEdit, CheckBox, ProgressIndicator, Slider, Switch, SpinBox, ScrollView } from "std-widgets.slint";
+
+// 受信履歴の1枚(サムネイルと、下に出す「日時 モード コールサイン」)
+export struct HistItem {
+    image: image,
+    caption: string,
+}
+
+// 画像に植え込む文字1か所ぶん(位置の名前、文字、過去10回の履歴、フォント、大きさ)
+component TextBlock inherits Rectangle {
+    in property <string> title;
+    in property <[string]> fonts;
+    in property <[string]> history;
+    in property <bool> locked: false;
+    in-out property <string> text;
+    in-out property <int> font-index;
+    in-out property <int> size: 24;
+    callback edited-any();
+
+    width: 320px;
+    height: 104px;
+    background: #202028;
+    border-radius: 4px;
+
+    // 履歴(過去10回)のドロップダウン
+    popup := PopupWindow {
+        x: 6px;
+        y: 52px;
+        width: root.width - 12px;
+        height: max(1, min(root.history.length, 10)) * 30px + 8px;
+        Rectangle {
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #808080;
+            VerticalLayout {
+                padding: 4px;
+                for h in root.history: Rectangle {
+                    height: 30px;
+                    Rectangle { background: ta.has-hover ? #dbe8ff : transparent; }
+                    Text { x: 6px; width: parent.width - 12px; text: h; color: #202020; vertical-alignment: center; overflow: elide; }
+                    ta := TouchArea {
+                        clicked => {
+                            root.text = h;
+                            root.edited-any();
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: 5px;
+        spacing: 3px;
+        Text { text: root.title; font-size: 13.2px; color: #c0c0d0; }
+        HorizontalLayout {
+            spacing: 2px;
+            LineEdit {
+                text <=> root.text;
+                placeholder-text: "文字";
+                enabled: !root.locked;
+                horizontal-stretch: 1;
+                edited(t) => { root.edited-any(); }
+            }
+            Button {
+                text: "クリア";
+                width: 72px;
+                enabled: !root.locked && root.text != "";
+                clicked => {
+                    root.text = "";
+                    root.edited-any();
+                }
+            }
+            Button {
+                text: "▼";
+                width: 38px;
+                enabled: !root.locked && root.history.length > 0;
+                clicked => { popup.show(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            ComboBox {
+                model: root.fonts;
+                current-index <=> root.font-index;
+                enabled: !root.locked;
+                selected(v) => { root.edited-any(); }
+            }
+            SpinBox {
+                value <=> root.size;
+                minimum: 6;
+                maximum: 200;
+                width: 120px;
+                enabled: !root.locked;
+                edited(v) => { root.edited-any(); }
+            }
+        }
+    }
+}
+
+// ウィンドウの大きさは数値で決めない(起動時は最大化、端のドラッグで拡縮できる)。
+// 中の各部品(画像・グラフ・文字入力・履歴・テンプレート)は固定サイズ。
+// ウィンドウが内容より小さいときは、縦・横のスクロールバーが出る。
+// 左半分が受信、右半分が送信。操作は画像の上。
+// 画像を領域の中央に、拡縮せず等倍で置く部品(領域より大きい分は切り取る)。
+// 画像バッファはRust側で既に表示倍率(2倍または等倍)にしてある。
+// off-x / off-y = 画像の左上の位置(クリック位置 → 画像座標の変換に使う)
+// 自前のメニューの1項目(文字は 16.8px)。
+// mark: 0=なし、1=ラジオ(選択)、2=ラジオ(未選択)、3=チェック(オン)、4=チェック(オフ)。
+// 記号の文字(●○☑☐)は字体によって大きさが違うので、同じ大きさの図形で描く
+component MenuEntry inherits Rectangle {
+    in property <string> title;
+    in property <bool> enabled: true;
+    in property <int> mark: 0;
+    callback clicked();
+    height: 30px;
+    background: ta.has-hover && root.enabled ? #cfe4ff : transparent;
+    if root.mark != 0: Rectangle {
+        x: 14px;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-width: 1.5px;
+        border-color: root.enabled ? #202020 : #808080;
+        border-radius: (root.mark == 1 || root.mark == 2) ? 7px : 2px;
+        background: (root.mark == 1 || root.mark == 3) ? #202020 : transparent;
+    }
+    Text {
+        x: root.mark != 0 ? 38px : 14px;
+        width: parent.width - self.x - 14px;
+        height: parent.height;
+        text: root.title;
+        font-size: 16.8px;
+        color: root.enabled ? #202020 : #808080;
+        vertical-alignment: center;
+        overflow: TextOverflow.elide;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuLine inherits Rectangle {
+    height: 9px;
+    Rectangle { x: 8px; y: 4px; width: parent.width - 16px; height: 1px; background: #b0b0b0; }
+}
+
+// ノイズ対策の1行: スイッチ(オン/オフ) + スライダー(効かせ具合) + 値の表示 + 説明
+component DspRow inherits Rectangle {
+    in property <string> title;
+    in property <string> value-text;
+    in-out property <bool> on;
+    in-out property <float> amount;
+    callback edited();
+    callback committed();
+    width: 650px;
+    height: 26px;
+    Switch {
+        x: 0px;
+        y: 1px;
+        width: 236px;
+        height: 24px;
+        text: root.title;
+        checked <=> root.on;
+        toggled => {
+            root.edited();
+            root.committed();
+        }
+    }
+    Slider {
+        x: 242px;
+        y: 4px;
+        width: 236px;
+        height: 18px;
+        minimum: 0;
+        maximum: 1;
+        value <=> root.amount;
+        enabled: root.on;
+        changed(v) => { root.edited(); }
+        released(v) => { root.committed(); }
+    }
+    Text { x: 486px; y: 1px; width: 164px; height: 24px; text: root.value-text; font-size: 13px; vertical-alignment: center; }
+}
+
+// 同期モニターの1項目
+component MonCell inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: #d0d0d0;
+    width: 214px;
+    height: 22px;
+    Text { x: 0px; y: 0px; width: 112px; height: 22px; text: root.label; font-size: 12.5px; color: #909090; vertical-alignment: center; }
+    Text { x: 112px; y: 0px; width: 102px; height: 22px; text: root.value; font-size: 14px; color: root.value-color; font-weight: 700; vertical-alignment: center; }
+}
+
+component PictureView inherits Rectangle {
+    in property <image> source;
+    out property <length> shown-w: root.source.width * 1px;
+    out property <length> shown-h: root.source.height * 1px;
+    out property <length> off-x: (root.width - root.shown-w) / 2;
+    out property <length> off-y: (root.height - root.shown-h) / 2;
+    background: #181818;
+    clip: true;
+    Image {
+        source: root.source;
+        x: root.off-x;
+        y: root.off-y;
+        width: root.shown-w;
+        height: root.shown-h;
+        image-rendering: pixelated;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "SSTV 送受信";
+    icon: @image-url("../assets/icon.png");
+    maximized: true;
+    default-font-size: 16.8px; // 文字は標準(14px)の1.2倍
+
+    // ---- 受信
+    in property <image> picture;
+    in property <image> graph;
+    in property <[HistItem]> thumbs;
+    in property <string> save-dir;
+    in property <string> template-dir;
+    in property <string> save-format: "jpg";
+    in property <bool> denoise: true;
+    in-out property <bool> rename-open: false;
+    in-out property <int> rename-index: -1;
+    in-out property <string> rename-text;
+    in property <string> span-end: "446.4 ms";
+    in property <string> span-mid: "223.2 ms";
+    in property <string> status: "停止中";
+    in property <string> info;
+    in property <float> level;
+    in property <[string]> devices;
+    in property <[string]> out-devices;
+    in property <[string]> com-ports;
+    in property <bool> running;
+    in-out property <int> source-index: 1; // 0=WAV 1=ライン入力(既定) 2=PC再生音 3=URL
+    in-out property <int> mode-index: 0;
+    in-out property <int> device-index: 0;
+    in-out property <int> out-index: 0;
+    in-out property <string> wav-path;
+    in-out property <string> stream-url: "http://";
+    in-out property <bool> wav-fast: false;
+    in-out property <bool> sweep-color: false;
+
+    // ---- 送信
+    in property <image> tx-picture;
+    in property <[image]> templates;
+    in property <[string]> tx-fonts;
+    in property <[string]> tx-hist-0;
+    in property <[string]> tx-hist-1;
+    in property <[string]> tx-hist-2;
+    in property <[string]> tx-hist-3;
+    in property <float> tx-marker-y;
+    in property <bool> tx-marker-visible: false;
+    in property <string> tx-status: "待機中";
+    in property <float> tx-progress;
+    in property <bool> tx-running;
+    in-out property <int> tx-in-index: 0;
+    in-out property <int> tx-mode-index: 0;
+    in-out property <int> tx-out-index: 0;
+    in-out property <int> tx-dev-index: 0;
+    in-out property <string> tx-in-path;
+    in-out property <string> tx-out-path;
+    in-out property <int> tx-ptt-index: 0;
+    in-out property <int> tx-radio-index: 0;
+    in-out property <int> tx-com-index: 0;
+    in-out property <int> tx-baud-index: 0;
+    in-out property <string> tx-text-0;
+    in-out property <string> tx-text-1;
+    in-out property <string> tx-text-2;
+    in-out property <string> tx-text-3;
+    in-out property <int> tx-font-0;
+    in-out property <int> tx-font-1;
+    in-out property <int> tx-font-2;
+    in-out property <int> tx-font-3;
+    in-out property <int> tx-size-0: 24;
+    in-out property <int> tx-size-1: 24;
+    in-out property <int> tx-size-2: 24;
+    in-out property <int> tx-size-3: 24;
+
+    callback mode-changed(int);
+    callback sweep-changed(bool);
+    // ノイズ対策(グラフ下部のパネル)
+    in-out property <bool> dsp-dc-on: true;
+    in-out property <float> dsp-dc-amt: 0.3;
+    in-out property <bool> dsp-lms-on: false;
+    in-out property <float> dsp-lms-amt: 0.3;
+    in-out property <bool> dsp-vis-on: true;
+    in-out property <float> dsp-vis-amt: 0.5;
+    in-out property <bool> dsp-pll-on: true;
+    in-out property <float> dsp-pll-amt: 0.5;
+    in-out property <bool> dsp-avg-on: true;
+    in-out property <float> dsp-avg-amt: 0.5;
+    in-out property <bool> dsp-fo-on: true;
+    in-out property <float> dsp-fo-amt: 1.0;
+    in property <string> mon-foff: "-";
+    callback dsp-changed();
+    callback dsp-commit();
+    // 同期モニター
+    in property <string> mon-vis: "-";
+    in property <string> mon-state: "待機";
+    in property <int> mon-state-code: 0;
+    in property <string> mon-conf: "0%";
+    in property <float> mon-conf-val: 0;
+    in property <string> mon-rate: "0%";
+    in property <string> mon-snr: "-";
+    in property <string> mon-period: "-";
+    in property <string> mon-diff: "-";
+    in property <string> mon-jitter: "-";
+    in property <string> mon-missed: "0";
+    callback start();
+    callback stop();
+    callback browse();
+    callback tx-browse-in();
+    callback tx-browse-out();
+    callback tx-preview-changed();
+    callback tx-fields-changed();
+    callback tx-mouse-down(float, float);
+    callback tx-mouse-move(float, float);
+    callback tx-mouse-up();
+    callback tx-template-pick(int);
+    callback tx-template-reload();
+    callback hist-rename(int);
+    callback hist-show(int);
+    callback save-discard();
+    in property <bool> save-audio: true;
+    callback set-save-audio(bool);
+    callback hist-rename-commit();
+    callback hist-delete(int, bool);
+    // 受信完了後のファイル名入力窓。空の名前 = 自動の名前(NOCALL_モード名)で保存
+    in-out property <bool> save-open: false;
+    in-out property <string> save-text;
+    in-out property <int> save-left: 10;      // 自動保存までの残り秒
+    in-out property <bool> save-counting: false; // 入力が始まったら止まる
+    in property <string> save-default;
+    in property <string> save-info;
+    in property <image> save-thumb;
+    callback save-commit(string);
+    callback set-save-dir();
+    callback set-template-dir();
+    callback set-save-format(string);
+    callback toggle-denoise();
+    callback open-guide();
+    callback tx-start();
+    callback tx-stop();
+    callback tx-ptt-test();
+    callback com-refresh();
+
+    changed mode-index => {
+        root.mode-changed(root.mode-index);
+    }
+    changed sweep-color => {
+        root.sweep-changed(root.sweep-color);
+    }
+    changed tx-mode-index => {
+        root.tx-preview-changed();
+    }
+    changed tx-in-index => {
+        root.tx-preview-changed();
+    }
+    changed tx-running => {
+        if (!root.tx-running) {
+            root.tx-preview-changed();
+        }
+    }
+
+    // ---- 内容の各部品は固定サイズ。ウィンドウが内容より小さいときだけ、縦・横のバーを出す。
+    //      バーは内容に重ならないよう、内容の外側の専用の帯(sb)に置く。
+    //      内容の高さはウィンドウの高さまで(履歴・テンプレートの一覧が下まで伸びる)
+    property <length> sb: 14px;
+    property <length> mb: 32px;        // 自前のメニューバーの高さ
+    property <length> cw: 1888px;      // 内容の幅
+    property <length> min-ch: 1080px;  // 内容の最小の高さ(グラフ下部のノイズ対策パネルまで)
+    property <bool> need-v0: root.min-ch > root.height - root.mb;
+    property <bool> need-h0: root.cw > root.width;
+    property <bool> need-v: root.need-v0 || (root.need-h0 && root.min-ch > root.height - root.mb - root.sb);
+    property <bool> need-h: root.need-h0 || (root.need-v && root.cw > root.width - root.sb);
+    property <length> view-w: root.width - (root.need-v ? root.sb : 0px);
+    property <length> view-h: root.height - root.mb - (root.need-h ? root.sb : 0px);
+    property <length> full-h: max(root.min-ch, root.view-h);
+    property <length> thumb-v: max(30px, root.view-h * (root.view-h / root.full-h));
+    property <length> thumb-hz: max(30px, root.view-w * (root.view-w / root.cw));
+    // ウィンドウの大きさが変わったとき、はみ出した表示位置を戻す
+    changed view-h => { flick.content-y = max(min(0px, flick.content-y), min(0px, root.view-h - root.full-h)); }
+    changed view-w => { flick.content-x = max(min(0px, flick.content-x), min(0px, root.view-w - root.cw)); }
+    function scroll-v-to(my: length) {
+        flick.content-y = -max(0px, min(root.full-h - root.view-h, (my - root.thumb-v / 2) / max(1px, root.view-h - root.thumb-v) * (root.full-h - root.view-h)));
+    }
+    function scroll-h-to(mx: length) {
+        flick.content-x = -max(0px, min(root.cw - root.view-w, (mx - root.thumb-hz / 2) / max(1px, root.view-w - root.thumb-hz) * (root.cw - root.view-w)));
+    }
+
+
+    // ---- メニューバー(自前。OS標準のメニューは文字の大きさを変えられないため)。文字は 16.8px
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.mb;
+        background: #e8e8e8;
+        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: #b0b0b0; }
+        Rectangle {
+            x: 6px;
+            width: 76px;
+            background: ta-set.has-hover ? #cfe4ff : transparent;
+            Text { text: "設定"; font-size: 16.8px; color: #202020; horizontal-alignment: center; vertical-alignment: center; }
+            ta-set := TouchArea { clicked => { settings-popup.show(); } }
+        }
+        Rectangle {
+            x: 86px;
+            width: 92px;
+            background: ta-help.has-hover ? #cfe4ff : transparent;
+            Text { text: "ヘルプ"; font-size: 16.8px; color: #202020; horizontal-alignment: center; vertical-alignment: center; }
+            ta-help := TouchArea { clicked => { help-popup.show(); } }
+        }
+    }
+
+    flick := Flickable {
+        x: 0px;
+        y: root.mb;
+        width: root.view-w;
+        height: root.view-h;
+        content-width: root.cw;
+        content-height: root.full-h;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.cw;
+            height: root.full-h;
+
+            // 左右の仕切り
+            Rectangle {
+                x: 929px;
+                y: 0px;
+                width: 2px;
+                height: root.full-h;
+                background: #404040;
+            }
+
+            // =====================================================  受信(左半分)
+            // ---- 操作(画像の上): 入力、モード、開始/停止、入力ごとの設定(ファイル/デバイス/URL)
+            HorizontalLayout {
+                x: 50px;
+                y: 4px;
+                width: 860px;
+                height: 36px;
+                spacing: 8px;
+                Text { text: "受信"; font-size: 21.6px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                ComboBox {
+                    model: ["WAVファイル", "ライン入力(無線機など)", "PC再生音(ループバック)", "URLストリーム"];
+                    current-index <=> root.source-index;
+                    enabled: !root.running;
+                    width: 260px;
+                }
+                Text { text: "モード"; vertical-alignment: center; }
+                ComboBox {
+                    model: ["Auto", "Martin 1", "Martin 2", "Scottie 1", "Scottie 2", "Scottie DX", "Robot 36", "Robot 72", "PD 120", "PD 180"];
+                    current-index <=> root.mode-index;
+                    width: 150px;
+                }
+                Button {
+                    text: root.running ? "受信 停止" : "受信 開始";
+                    primary: !root.running;
+                    width: 130px;
+                    clicked => {
+                        if (root.running) {
+                            root.stop();
+                        } else {
+                            root.start();
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                x: 50px;
+                y: 42px;
+                width: 860px;
+                height: 36px;
+                spacing: 8px;
+                if root.source-index == 0: HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        text <=> root.wav-path;
+                        placeholder-text: "WAVファイルのパス";
+                        enabled: !root.running;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "参照...";
+                        enabled: !root.running;
+                        width: 84px;
+                        clicked => { root.browse(); }
+                    }
+                    CheckBox {
+                        text: "高速";
+                        checked <=> root.wav-fast;
+                        enabled: !root.running;
+                    }
+                }
+                if root.source-index == 1: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "デバイス"; vertical-alignment: center; }
+                    ComboBox {
+                        model: root.devices;
+                        current-index <=> root.device-index;
+                        enabled: !root.running;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.source-index == 2: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "再生デバイス"; vertical-alignment: center; }
+                    ComboBox {
+                        model: root.out-devices;
+                        current-index <=> root.out-index;
+                        enabled: !root.running;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.source-index == 3: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "URL"; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.stream-url;
+                        placeholder-text: "http://.../stream.mp3";
+                        enabled: !root.running;
+                        horizontal-stretch: 1;
+                    }
+                }
+                // 動作中の入力の情報(例: 48000 Hz / 2ch / PC再生音)。デバイスの選択の右
+                Text {
+                    width: 250px;
+                    text: root.info;
+                    font-size: 13.2px;
+                    color: #707070;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+            }
+
+            // ---- 受信済みの画像(200x160)。新しいものが上。右クリックで「ファイル名を変更」「削除」
+            //      スクロールバー(右の22px)と画像が重ならないよう、表示領域を画像より広くしている
+            Text { x: 40px; y: 88px; width: 192px; text: "受信が完了した画像が、ここに新しい順で並びます"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.thumbs.length == 0; }
+            ScrollView {
+                x: 34px;
+                y: 82px;
+                width: 226px;
+                height: root.full-h - 82px - 8px;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                VerticalLayout {
+                    width: 202px;
+                    spacing: 8px;
+                    alignment: LayoutAlignment.start;
+                    for t[i] in root.thumbs: Rectangle {
+                        width: 202px;
+                        height: 200px;
+                        // 黒の細い線で囲む
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 202px;
+                            height: 162px;
+                            background: #181818;
+                            border-width: 1px;
+                            border-color: #000000;
+                            Image {
+                                x: 1px;
+                                y: 1px;
+                                width: 200px;
+                                height: 160px;
+                                source: t.image;
+                            }
+                            ContextMenuArea {
+                                Menu {
+                                    MenuItem { title: "メイン画面に映す"; activated => { root.hist-show(i); } }
+                                    MenuSeparator {}
+                                    MenuItem { title: "ファイル名を変更..."; activated => { root.hist-rename(i); } }
+                                    MenuSeparator {}
+                                    MenuItem { title: "削除(履歴とファイル)"; activated => { root.hist-delete(i, true); } }
+                                    MenuItem { title: "履歴から外す(ファイルは残す)"; activated => { root.hist-delete(i, false); } }
+                                }
+                            }
+                        }
+                        // 日時 モード コールサイン
+                        Text {
+                            x: 0px;
+                            y: 165px;
+                            width: 202px;
+                            height: 34px;
+                            text: t.caption;
+                            font-size: 12px;
+                            color: #303030;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // ---- メイン表示(650x520)。送信画像と同じ位置・大きさ。画像は中央配置、PD以外は2倍、PDは等倍
+            PictureView {
+                x: 260px;
+                y: 82px;
+                width: 650px;
+                height: 520px;
+                source: root.picture;
+            }
+
+            // ---- 周波数グラフ(650x120)。縦軸 1000〜2500Hz(12.5Hz/px)
+            Rectangle {
+                x: 260px;
+                y: 604px;
+                width: 650px;
+                height: 120px;
+                background: #101016;
+                Image {
+                    source: root.graph;
+                    x: 0px;
+                    y: 0px;
+                    width: 650px;
+                    height: 120px;
+                }
+                Text { x: 3px; y: 0px;   text: "2500 Hz"; font-size: 11px; color: #909090; }
+                Text { x: 3px; y: 17px;  text: "2300 Hz(白)"; font-size: 11px; color: #909090; }
+                Text { x: 3px; y: 41px;  text: "1900 Hz"; font-size: 11px; color: #909090; }
+                Text { x: 3px; y: 73px;  text: "1500 Hz(黒)"; font-size: 11px; color: #909090; }
+                Text { x: 3px; y: 90px;  text: "1200 Hz(同期)"; font-size: 11px; color: #c08080; }
+                Text { x: 3px; y: 105px; text: "1000 Hz"; font-size: 11px; color: #909090; }
+            }
+            Text { x: 262px; y: 726px; text: "0 ms(同期でトリガ)"; font-size: 12px; color: #909090; }
+            Text { x: 535px; y: 726px; text: root.span-mid; font-size: 12px; color: #909090; width: 100px; horizontal-alignment: center; }
+            Text { x: 790px; y: 726px; text: root.span-end; font-size: 12px; color: #909090; width: 118px; horizontal-alignment: right; }
+
+            // ---- グラフの下: 掃引の切り替え、入力レベル、状態
+            Switch {
+                x: 260px;
+                y: 742px;
+                width: 280px;
+                height: 30px;
+                text: root.sweep-color ? "掃引: 色ごと" : "掃引: 1ライン(3色分)";
+                checked <=> root.sweep-color;
+            }
+            ProgressIndicator {
+                x: 548px;
+                y: 754px;
+                width: 105px;
+                height: 6px;
+                progress: root.level;
+            }
+            // 状態表示: 送信側の状態表示と同じ高さ・同じ文字の大きさ
+            Text { x: 260px; y: 774px; width: 650px; height: 40px; text: root.status; wrap: word-wrap; }
+
+            // ---- ノイズ対策パネル(グラフの下): スイッチ = オン/オフ、スライダー = 効かせ具合。受信中も変えられる
+            Text { x: 260px; y: 816px; width: 650px; height: 18px; text: "ノイズ対策(スイッチ = オン/オフ、スライダー = 効かせ具合)"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            DspRow {
+                x: 260px;
+                y: 836px;
+                title: "DC除去";
+                value-text: "カットオフ " + Math.round(20 + 280 * root.dsp-dc-amt) + " Hz";
+                on <=> root.dsp-dc-on;
+                amount <=> root.dsp-dc-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+            DspRow {
+                x: 260px;
+                y: 862px;
+                title: "LMS(ビート音除去)";
+                value-text: "追従 " + Math.round(root.dsp-lms-amt * 100) + " %";
+                on <=> root.dsp-lms-on;
+                amount <=> root.dsp-lms-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+            DspRow {
+                x: 260px;
+                y: 888px;
+                title: "VISソフト判定";
+                value-text: "訂正 " + Math.round(root.dsp-vis-amt * 100) + " %";
+                on <=> root.dsp-vis-on;
+                amount <=> root.dsp-vis-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+            DspRow {
+                x: 260px;
+                y: 914px;
+                title: "信頼度PLL・予測で継続";
+                value-text: "慎重さ " + Math.round(root.dsp-pll-amt * 100) + " %";
+                on <=> root.dsp-pll-on;
+                amount <=> root.dsp-pll-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+            DspRow {
+                x: 260px;
+                y: 940px;
+                title: "周波数ずれ補正";
+                value-text: "ずれ " + root.mon-foff + " 補正 " + Math.round(root.dsp-fo-amt * 100) + "%";
+                on <=> root.dsp-fo-on;
+                amount <=> root.dsp-fo-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+            DspRow {
+                x: 260px;
+                y: 966px;
+                title: "画素積算・平滑化";
+                value-text: "強さ " + Math.round(root.dsp-avg-amt * 100) + " %";
+                on <=> root.dsp-avg-on;
+                amount <=> root.dsp-avg-amt;
+                edited => { root.dsp-changed(); }
+                committed => { root.dsp-commit(); }
+            }
+
+            // ---- 同期モニター(受信中の同期の状態を数値で表示)
+            Text { x: 260px; y: 994px; width: 650px; height: 16px; text: "同期モニター"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            MonCell { x: 260px; y: 1012px; label: "VIS判定"; value: root.mon-vis; }
+            MonCell {
+                x: 478px;
+                y: 1012px;
+                label: "同期ロック";
+                value: root.mon-state;
+                value-color: root.mon-state-code == 2 ? #3cb043 : (root.mon-state-code == 3 ? #e08a00 : (root.mon-state-code == 1 ? #4a90d9 : #808080));
+            }
+            MonCell { x: 696px; y: 1012px; label: "欠落同期数"; value: root.mon-missed; }
+            MonCell { x: 260px; y: 1034px; label: "1200Hz信頼度"; value: root.mon-conf; }
+            MonCell { x: 478px; y: 1034px; label: "同期検出率"; value: root.mon-rate; }
+            MonCell { x: 696px; y: 1034px; label: "音声S/N推定"; value: root.mon-snr; }
+            MonCell { x: 260px; y: 1056px; label: "推定ライン周期"; value: root.mon-period; }
+            MonCell { x: 478px; y: 1056px; label: "標準との差"; value: root.mon-diff; }
+            MonCell { x: 696px; y: 1056px; label: "同期ジッター"; value: root.mon-jitter; }
+
+            // =====================================================  送信(右半分)
+            // ---- 操作(画像の上): 入力、モード、出力、開始/停止、進捗バー
+            HorizontalLayout {
+                x: 982px;
+                y: 4px;
+                width: 860px;
+                height: 36px;
+                spacing: 8px;
+                Text { text: "送信"; font-size: 21.6px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                ComboBox {
+                    model: ["画像ファイル", "WAVファイル"];
+                    current-index <=> root.tx-in-index;
+                    enabled: !root.tx-running;
+                    width: 150px;
+                }
+                LineEdit {
+                    text <=> root.tx-in-path;
+                    placeholder-text: root.tx-in-index == 0 ? "画像ファイル(png/jpg/bmp/gif)" : "WAVファイル";
+                    enabled: !root.tx-running;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "参照...";
+                    enabled: !root.tx-running;
+                    width: 84px;
+                    clicked => { root.tx-browse-in(); }
+                }
+                Text { text: "モード"; vertical-alignment: center; }
+                ComboBox {
+                    model: ["Martin 1", "Martin 2", "Scottie 1", "Scottie 2", "Scottie DX", "Robot 36", "Robot 72", "PD 120", "PD 180"];
+                    current-index <=> root.tx-mode-index;
+                    enabled: root.tx-in-index == 0 && !root.tx-running;
+                    width: 150px;
+                }
+                Button {
+                    text: root.tx-running ? "送信 停止" : "送信 開始";
+                    primary: !root.tx-running;
+                    width: 130px;
+                    clicked => {
+                        if (root.tx-running) {
+                            root.tx-stop();
+                        } else {
+                            root.tx-start();
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                x: 982px;
+                y: 42px;
+                width: 860px;
+                height: 36px;
+                spacing: 8px;
+                Text { text: "出力"; vertical-alignment: center; }
+                ComboBox {
+                    model: ["LINEアウト", "WAVファイル"];
+                    current-index <=> root.tx-out-index;
+                    enabled: !root.tx-running;
+                    width: 150px;
+                }
+                if root.tx-out-index == 0: ComboBox {
+                    model: root.out-devices;
+                    current-index <=> root.tx-dev-index;
+                    enabled: !root.tx-running;
+                    width: 340px;
+                }
+                if root.tx-out-index == 1: HorizontalLayout {
+                    spacing: 8px;
+                    width: 340px;
+                    LineEdit {
+                        text <=> root.tx-out-path;
+                        placeholder-text: "保存先のWAVファイル";
+                        enabled: !root.tx-running;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "保存先...";
+                        enabled: !root.tx-running;
+                        width: 96px;
+                        clicked => { root.tx-browse-out(); }
+                    }
+                }
+                Text { text: "進捗"; vertical-alignment: center; }
+                ProgressIndicator {
+                    progress: root.tx-progress;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "テンプレ更新";
+                    enabled: !root.tx-running;
+                    width: 130px;
+                    clicked => { root.tx-template-reload(); }
+                }
+            }
+
+            // ---- 送信画像(650x520)。点線の枠をドラッグして文字の位置を決める
+            tx-pic := PictureView {
+                x: 982px;
+                y: 82px;
+                width: 650px;
+                height: 520px;
+                source: root.tx-picture;
+            }
+            // マウス位置 → 画像バッファの画素座標(余白を戻す)
+            TouchArea {
+                x: tx-pic.x;
+                y: tx-pic.y;
+                width: tx-pic.width;
+                height: tx-pic.height;
+                enabled: !root.tx-running;
+                mouse-cursor: MouseCursor.move;
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        root.tx-mouse-down((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
+                    } else if (e.kind == PointerEventKind.up) {
+                        root.tx-mouse-up();
+                    }
+                }
+                moved => {
+                    root.tx-mouse-move((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
+                }
+            }
+            // ---- 送信中のライン: 画像の左右の三角形(頂点が、いま送っているラインの高さを指す)+ 画像上の白い横線
+            if root.tx-marker-visible: Path {
+                x: 958px;
+                y: tx-pic.y + tx-pic.off-y + root.tx-marker-y * 1px - 10px;
+                width: 22px;
+                height: 20px;
+                viewbox-width: 22;
+                viewbox-height: 20;
+                commands: "M 0 0 L 22 10 L 0 20 Z";
+                fill: #ffd400;
+                stroke: #000000;
+                stroke-width: 1.5px;
+            }
+            if root.tx-marker-visible: Path {
+                x: 1634px;
+                y: tx-pic.y + tx-pic.off-y + root.tx-marker-y * 1px - 10px;
+                width: 22px;
+                height: 20px;
+                viewbox-width: 22;
+                viewbox-height: 20;
+                commands: "M 22 0 L 0 10 L 22 20 Z";
+                fill: #ffd400;
+                stroke: #000000;
+                stroke-width: 1.5px;
+            }
+
+            // ---- 画像に植え込む文字(左上・右上・左下・右下)
+            TextBlock {
+                x: 982px; y: 604px; title: "左上"; fonts: root.tx-fonts; history: root.tx-hist-0; locked: root.tx-running;
+                text <=> root.tx-text-0; font-index <=> root.tx-font-0; size <=> root.tx-size-0;
+                edited-any => { root.tx-fields-changed(); }
+            }
+            TextBlock {
+                x: 1312px; y: 604px; title: "右上"; fonts: root.tx-fonts; history: root.tx-hist-1; locked: root.tx-running;
+                text <=> root.tx-text-1; font-index <=> root.tx-font-1; size <=> root.tx-size-1;
+                edited-any => { root.tx-fields-changed(); }
+            }
+            TextBlock {
+                x: 982px; y: 710px; title: "左下"; fonts: root.tx-fonts; history: root.tx-hist-2; locked: root.tx-running;
+                text <=> root.tx-text-2; font-index <=> root.tx-font-2; size <=> root.tx-size-2;
+                edited-any => { root.tx-fields-changed(); }
+            }
+            TextBlock {
+                x: 1312px; y: 710px; title: "右下"; fonts: root.tx-fonts; history: root.tx-hist-3; locked: root.tx-running;
+                text <=> root.tx-text-3; font-index <=> root.tx-font-3; size <=> root.tx-size-3;
+                edited-any => { root.tx-fields-changed(); }
+            }
+
+            Text {
+                x: 982px;
+                y: 816px;
+                width: 650px;
+                height: 16px;
+                text: "点線の枠をドラッグして文字の位置を調整 / 白い横線と左右の三角形 = いま送信しているライン";
+                font-size: 12px;
+                color: #808080;
+                wrap: word-wrap;
+            }
+
+            // ---- PTT(CI-V)
+            HorizontalLayout {
+                x: 982px;
+                y: 834px;
+                width: 670px;
+                height: 36px;
+                spacing: 8px;
+                Text { text: "PTT"; vertical-alignment: center; }
+                ComboBox {
+                    model: ["なし(手動)", "CI-V"];
+                    current-index <=> root.tx-ptt-index;
+                    enabled: !root.tx-running;
+                    width: 140px;
+                }
+                if root.tx-ptt-index == 1 && root.tx-out-index == 0: HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        model: ["IC-7300 (CI-V 94h)", "IC-705 (CI-V A4h)"];
+                        current-index <=> root.tx-radio-index;
+                        enabled: !root.tx-running;
+                        width: 220px;
+                    }
+                    ComboBox {
+                        model: root.com-ports;
+                        current-index <=> root.tx-com-index;
+                        enabled: !root.tx-running;
+                        width: 140px;
+                    }
+                    Button {
+                        text: "更新";
+                        enabled: !root.tx-running;
+                        width: 70px;
+                        clicked => { root.com-refresh(); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.tx-ptt-index == 1 && root.tx-out-index == 0: HorizontalLayout {
+                x: 982px;
+                y: 872px;
+                width: 670px;
+                height: 36px;
+                spacing: 8px;
+                ComboBox {
+                    model: ["115200 bps", "57600 bps", "38400 bps", "19200 bps", "9600 bps"];
+                    current-index <=> root.tx-baud-index;
+                    enabled: !root.tx-running;
+                    width: 150px;
+                }
+                Button {
+                    text: "CI-V 接続テスト(周波数を読む)";
+                    enabled: !root.tx-running;
+                    width: 310px;
+                    clicked => { root.tx-ptt-test(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                x: 982px;
+                y: 912px;
+                width: 650px;
+                height: 56px;
+                text: root.tx-status;
+                wrap: word-wrap;
+            }
+
+            // ---- 送信するテンプレート画像(送信画像の右上から、上から順)。クリックで送信画像にする
+            Text { x: 1668px; y: 88px; width: 192px; text: "設定メニューで指定したフォルダの画像が、ここに並びます。クリックで送信画像にします"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.templates.length == 0; }
+            ScrollView {
+                x: 1662px;
+                y: 82px;
+                width: 226px;
+                height: root.full-h - 82px - 8px;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                VerticalLayout {
+                    width: 202px;
+                    spacing: 8px;
+                    alignment: LayoutAlignment.start;
+                    for t[i] in root.templates: Rectangle {
+                        width: 202px;
+                        height: 162px;
+                        background: #181818;
+                        border-width: 1px;
+                        border-color: #000000;
+                        Image {
+                            x: 1px;
+                            y: 1px;
+                            width: 200px;
+                            height: 160px;
+                            source: t;
+                        }
+                        TouchArea {
+                            enabled: !root.tx-running;
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.tx-template-pick(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+    // ---- 設定メニュー
+    settings-popup := PopupWindow {
+        x: 6px;
+        y: root.mb;
+        width: min(620px, root.width - 12px);
+        height: 266px;
+        Rectangle {
+            background: #f6f6f6;
+            border-width: 1px;
+            border-color: #808080;
+            VerticalLayout {
+                padding: 4px;
+                MenuEntry { title: "受信画像の保存フォルダ..."; clicked => { root.set-save-dir(); } }
+                MenuEntry { title: "現在: " + root.save-dir; enabled: false; }
+                MenuEntry { title: "テンプレート画像のフォルダ..."; clicked => { root.set-template-dir(); } }
+                MenuEntry { title: "現在: " + root.template-dir; enabled: false; }
+                MenuLine {}
+                MenuEntry { mark: root.save-format == "jpg" ? 1 : 2; title: "保存形式: JPEG (.jpg)"; clicked => { root.set-save-format("jpg"); } }
+                MenuEntry { mark: root.save-format == "png" ? 1 : 2; title: "保存形式: PNG (.png)"; clicked => { root.set-save-format("png"); } }
+                MenuLine {}
+                MenuEntry { mark: root.denoise ? 3 : 4; title: "ノイズ低減(弱い信号の画像に、保存のときにかける)"; clicked => { root.toggle-denoise(); } }
+                MenuEntry { mark: root.save-audio ? 3 : 4; title: "受信した音声(wav)を保存する"; clicked => { root.set-save-audio(!root.save-audio); } }
+            }
+        }
+    }
+
+    // ---- ヘルプメニュー
+    help-popup := PopupWindow {
+        x: 86px;
+        y: root.mb;
+        width: 340px;
+        height: 38px;
+        Rectangle {
+            background: #f6f6f6;
+            border-width: 1px;
+            border-color: #808080;
+            VerticalLayout {
+                padding: 4px;
+                MenuEntry { title: "使い方ガイドを開く"; clicked => { root.open-guide(); } }
+            }
+        }
+    }
+
+    // ---- スクロールバー(縦・横)。つまみのドラッグ、帯のクリックで移動。マウスホイールも使える
+    if root.need-v: Rectangle {
+        x: root.width - root.sb;
+        y: root.mb;
+        width: root.sb;
+        height: root.view-h;
+        background: #e4e4e4;
+        Rectangle {
+            x: 2px;
+            width: parent.width - 4px;
+            height: root.thumb-v;
+            y: root.full-h > root.view-h ? (-flick.content-y) / (root.full-h - root.view-h) * (parent.height - root.thumb-v) : 0px;
+            border-radius: 5px;
+            background: vt.pressed ? #505050 : (vt.has-hover ? #707070 : #909090);
+        }
+        vt := TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.scroll-v-to(self.mouse-y);
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.scroll-v-to(self.mouse-y);
+                }
+            }
+        }
+    }
+    if root.need-h: Rectangle {
+        x: 0px;
+        y: root.height - root.sb;
+        width: root.view-w;
+        height: root.sb;
+        background: #e4e4e4;
+        Rectangle {
+            y: 2px;
+            height: parent.height - 4px;
+            width: root.thumb-hz;
+            x: root.cw > root.view-w ? (-flick.content-x) / (root.cw - root.view-w) * (parent.width - root.thumb-hz) : 0px;
+            border-radius: 5px;
+            background: ht.pressed ? #505050 : (ht.has-hover ? #707070 : #909090);
+        }
+        ht := TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.scroll-h-to(self.mouse-x);
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.scroll-h-to(self.mouse-x);
+                }
+            }
+        }
+    }
+    if root.need-v && root.need-h: Rectangle {
+        x: root.width - root.sb;
+        y: root.height - root.sb;
+        width: root.sb;
+        height: root.sb;
+        background: #e4e4e4;
+    }
+
+    // ---- 受信完了後のファイル名入力窓。入力がなければ10秒で自動の名前で保存する
+    //      (入力が始まったら時間切れの自動保存は止まり、Enterか[保存]で保存)
+    if root.save-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000070;
+        TouchArea { }
+        Timer {
+            interval: 1s;
+            running: root.save-open && root.save-counting;
+            triggered => {
+                if (root.save-left <= 1) {
+                    root.save-left = 0;
+                    root.save-counting = false;
+                    root.save-commit("");
+                } else {
+                    root.save-left -= 1;
+                }
+            }
+        }
+        Rectangle {
+            width: min(640px, parent.width - 20px);
+            height: 236px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #f4f4f4;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #606060;
+            Image {
+                x: 14px;
+                y: 14px;
+                width: 200px;
+                height: 160px;
+                source: root.save-thumb;
+            }
+            Text { x: 14px; y: 180px; width: 200px; text: root.save-info; font-size: 12px; color: #505050; wrap: word-wrap; }
+            VerticalLayout {
+                x: 228px;
+                y: 14px;
+                width: parent.width - 242px;
+                height: parent.height - 28px;
+                spacing: 8px;
+                Text { text: "受信した画像のファイル名(拡張子は自動)"; font-weight: 700; wrap: word-wrap; }
+                LineEdit {
+                    text <=> root.save-text;
+                    placeholder-text: root.save-default;
+                    init => { self.focus(); }
+                    edited(t) => { root.save-counting = false; }
+                    accepted(t) => { root.save-commit(root.save-text); }
+                }
+                Text {
+                    text: root.save-counting ? "入力がなければ、あと " + root.save-left + " 秒で「" + root.save-default + "」として自動保存します" : "Enter か [保存] で保存します";
+                    font-size: 13.2px;
+                    color: root.save-counting ? #a04000 : #505050;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: LayoutAlignment.end;
+                    Button { text: "保存しない"; clicked => { root.save-discard(); } }
+                    Button { text: "自動の名前で保存"; clicked => { root.save-commit(""); } }
+                    Button { text: "保存"; primary: true; clicked => { root.save-commit(root.save-text); } }
+                }
+            }
+        }
+    }
+
+    // ---- ファイル名の変更(受信履歴の右クリック → ファイル名を変更)
+    if root.rename-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000070;
+        TouchArea { }
+        Rectangle {
+            width: min(560px, parent.width - 20px);
+            height: 170px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #f4f4f4;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #606060;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text { text: "ファイル名を変更(拡張子 .jpg は自動で付きます)"; }
+                LineEdit {
+                    text <=> root.rename-text;
+                    // 開いたらすぐ入力できるよう、フォーカスを置いて全選択する
+                    init => {
+                        self.focus();
+                        self.select-all();
+                    }
+                    accepted(t) => { root.hist-rename-commit(); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: LayoutAlignment.end;
+                    Button { text: "キャンセル"; clicked => { root.rename-open = false; } }
+                    Button { text: "変更"; primary: true; clicked => { root.hist-rename-commit(); } }
+                }
+            }
+        }
+    }
+}
