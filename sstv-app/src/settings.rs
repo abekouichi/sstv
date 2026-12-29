@@ -60,6 +60,16 @@ pub struct Settings {
     pub denoise: bool,
     /// 受信した音声を、画像と同じ名前のwavで保存するか
     pub save_audio: bool,
+    /// 受信の入力レベル(スライダーの位置 0..1。0.5 = 0 dB、±20 dB)
+    pub rx_level: f32,
+    /// 送信の出力レベル(0..1 = 0〜100%)
+    pub tx_level: f32,
+    /// 送信中に、パソコンの標準の出力デバイスでも音を出す(モニター)
+    pub tx_monitor: bool,
+    /// 画像に植え込む文字(左上・右上・左下・右下)のフォント名。空 = 既定
+    pub text_fonts: Vec<String>,
+    /// 同上の文字の大きさ(256ラインの画像での大きさ。モードの高さに合わせて換算する)
+    pub text_sizes: Vec<f32>,
     /// ノイズ対策(DC除去・LMS・VISソフト判定・信頼度PLL)の設定。グラフ下部のパネルで変える
     pub dsp: DspSettings,
 }
@@ -73,6 +83,11 @@ impl Default for Settings {
             text_history: vec![Vec::new(); 4],
             denoise: true,
             save_audio: true,
+            rx_level: 0.5,
+            tx_level: 1.0,
+            tx_monitor: false,
+            text_fonts: Vec::new(),
+            text_sizes: Vec::new(),
             dsp: DspSettings::default(),
         }
     }

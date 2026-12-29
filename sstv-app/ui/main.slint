@@ -1,6 +1,12 @@
 import { Button, ComboBox, LineEdit, CheckBox, ProgressIndicator, Slider, Switch, SpinBox, ScrollView } from "std-widgets.slint";
 
 // 受信履歴の1枚(サムネイルと、下に出す「日時 モード コールサイン」)
+export struct GraphPart {
+    x: float,
+    w: float,
+    name: string,
+}
+
 export struct HistItem {
     image: image,
     caption: string,
@@ -230,11 +236,17 @@ export component MainWindow inherits Window {
     in-out property <bool> rename-open: false;
     in-out property <int> rename-index: -1;
     in-out property <string> rename-text;
+    in property <[GraphPart]> graph-parts;
     in property <string> span-end: "446.4 ms";
     in property <string> span-mid: "223.2 ms";
     in property <string> status: "停止中";
     in property <string> info;
     in property <float> level;
+    in-out property <float> rx-level: 0.5;
+    callback rx-level-changed(bool);
+    in-out property <float> tx-level: 1.0;
+    in-out property <bool> tx-monitor: false;
+    callback tx-live-changed(bool);
     in property <[string]> devices;
     in property <[string]> out-devices;
     in property <[string]> com-ports;
@@ -628,7 +640,14 @@ export component MainWindow inherits Window {
                     width: 650px;
                     height: 120px;
                 }
-                Text { x: 3px; y: 0px;   text: "2500 Hz"; font-size: 11px; color: #909090; }
+                // 区間の名前(同期・G・B・R・Y・R-Y・B-Y)。各区間の中央、グラフの上部に書く
+                for part in root.graph-parts: Text {
+                    x: max(2px, part.x * 1px + (part.w * 1px - self.preferred-width) / 2);
+                    y: 0px;
+                    text: part.name;
+                    font-size: 11px;
+                    color: #c8c8e0;
+                }
                 Text { x: 3px; y: 17px;  text: "2300 Hz(白)"; font-size: 11px; color: #909090; }
                 Text { x: 3px; y: 41px;  text: "1900 Hz"; font-size: 11px; color: #909090; }
                 Text { x: 3px; y: 73px;  text: "1500 Hz(黒)"; font-size: 11px; color: #909090; }
@@ -643,15 +662,36 @@ export component MainWindow inherits Window {
             Switch {
                 x: 260px;
                 y: 742px;
-                width: 280px;
+                width: 236px;
                 height: 30px;
                 text: root.sweep-color ? "掃引: 色ごと" : "掃引: 1ライン(3色分)";
                 checked <=> root.sweep-color;
             }
+            // 入力レベル: スライダー(0 dB が中央、±20 dB)と、その右に入力レベルメーター
+            Text {
+                x: 500px;
+                y: 742px;
+                width: 108px;
+                height: 30px;
+                text: "入力 " + (Math.round((root.rx-level - 0.5) * 40) >= 0 ? "+" : "") + Math.round((root.rx-level - 0.5) * 40) + " dB";
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Slider {
+                x: 610px;
+                y: 748px;
+                width: 150px;
+                height: 18px;
+                minimum: 0;
+                maximum: 1;
+                value <=> root.rx-level;
+                changed(v) => { root.rx-level-changed(false); }
+                released(v) => { root.rx-level-changed(true); }
+            }
             ProgressIndicator {
-                x: 548px;
+                x: 772px;
                 y: 754px;
-                width: 105px;
+                width: 128px;
                 height: 6px;
                 progress: root.level;
             }
@@ -984,6 +1024,37 @@ export component MainWindow inherits Window {
                 height: 56px;
                 text: root.tx-status;
                 wrap: word-wrap;
+            }
+
+            // ---- 送信の出力レベル(スライダー)とモニター出力(オン/オフ)。送信中でも変えられる
+            Text {
+                x: 982px;
+                y: 976px;
+                width: 150px;
+                height: 24px;
+                text: "出力レベル " + Math.round(root.tx-level * 100) + " %";
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Slider {
+                x: 1138px;
+                y: 979px;
+                width: 280px;
+                height: 18px;
+                minimum: 0;
+                maximum: 1;
+                value <=> root.tx-level;
+                changed(v) => { root.tx-live-changed(false); }
+                released(v) => { root.tx-live-changed(true); }
+            }
+            Switch {
+                x: 1440px;
+                y: 973px;
+                width: 200px;
+                height: 30px;
+                text: "モニター出力";
+                checked <=> root.tx-monitor;
+                toggled => { root.tx-live-changed(true); }
             }
 
             // ---- 送信するテンプレート画像(送信画像の右上から、上から順)。クリックで送信画像にする

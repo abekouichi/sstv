@@ -18,13 +18,16 @@ $map = [ordered]@{
     'encoder.rs'     = 'sstv-core\src'
     'noise.rs'       = 'sstv-core\tests'
     'dsp_effect.rs'  = 'sstv-core\tests'
+    'sweep_parts.rs' = 'sstv-core\tests'
     'noise_bench.rs' = 'sstv-core\examples'
     'session.rs'     = 'sstv-app\src'
     'main.rs'        = 'sstv-app\src'
     'settings.rs'    = 'sstv-app\src'
     'savedlg.rs'     = 'sstv-app\src'
+    'tx.rs'          = 'sstv-app\src'
     'main.slint'     = 'sstv-app\ui'
     'guide.html'     = 'guide'
+    'sstv.desktop'   = 'sstv-app\assets'
 }
 
 # もう要らないファイル(削除)

@@ -1,15 +1,16 @@
 //! 受信: デコーダ + 受信画像バッファ + 周波数グラフ + UI更新(間引き)
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
-use sstv_core::{DspConfig, Event, MonState, Mode, StreamDecoder, SweepKind, SyncMonitor, VisStatus, SWEEP_COLS};
+use slint::{Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
+use sstv_core::{DspConfig, Event, MonState, Mode, StreamDecoder, SweepKind, SweepPart, SyncMonitor, VisStatus, SWEEP_COLS};
 
 use crate::savedlg::{self, Pending};
 use crate::settings::Settings;
+use crate::GraphPart;
 use crate::view;
 use crate::MainWindow;
 
@@ -38,6 +39,15 @@ pub struct Ctl {
     pub settings: Mutex<Settings>,
     /// ノイズ対策(DC除去・LMS・VISソフト判定・信頼度PLL)。受信中でも変えられる
     pub dsp: Mutex<DspConfig>,
+    /// 受信の入力レベル[dB×10](0 = そのまま)。受信中でも変えられる
+    pub rx_gain_db10: AtomicI32,
+    /// 送信の出力レベル・モニター(送信中でも変えられる)
+    pub tx: std::sync::Arc<crate::tx::TxLive>,
+}
+
+/// 入力レベルのスライダー(0..1)→ dB×10。0.5 = 0 dB、±20 dB
+pub fn level_to_db10(v: f32) -> i32 {
+    (((v.clamp(0.0, 1.0) - 0.5) * 400.0).round()) as i32
 }
 
 /// 同期モニターの表示用の文字列
@@ -96,7 +106,7 @@ pub fn blank_image() -> Image {
 }
 
 pub fn blank_graph() -> Image {
-    Image::from_rgb8(render_graph(&[], [90, 255, 120]))
+    Image::from_rgb8(render_graph(&[], [90, 255, 120], &[]))
 }
 
 /// UIのモード番号(0 = Auto、1.. = Mode::ALL の順) → モード
@@ -121,7 +131,7 @@ fn graph_row(f: f32) -> usize {
 }
 
 /// 周波数トレースを 650x120 の画像にする(縦軸 1000〜2500Hz、12.5Hz/px)
-fn render_graph(freqs: &[f32], color: [u8; 3]) -> SharedPixelBuffer<Rgb8Pixel> {
+fn render_graph(freqs: &[f32], color: [u8; 3], parts: &[SweepPart]) -> SharedPixelBuffer<Rgb8Pixel> {
     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(GW as u32, GH as u32);
     let px = buf.make_mut_slice();
     px.fill(Rgb8Pixel { r: 16, g: 16, b: 22 });
@@ -147,6 +157,15 @@ fn render_graph(freqs: &[f32], color: [u8; 3]) -> SharedPixelBuffer<Rgb8Pixel> {
         let y = graph_row(f);
         for x in 0..GW {
             px[y * GW + x] = c;
+        }
+    }
+    // 区間(同期・G・B・R・Y・R-Y・B-Y)の区切り: 各区間の境目に、薄く細い縦線を引く。名前は画面側が上部に書く
+    for p in parts {
+        for x in [p.x0, p.x1] {
+            let xi = ((x * GW as f32).round() as usize).min(GW - 1);
+            for yy in 0..GH {
+                px[yy * GW + xi] = Rgb8Pixel { r: 58, g: 58, b: 78 };
+            }
         }
     }
     // トレース(隣の列と縦につないで描く)
@@ -184,7 +203,7 @@ pub struct Session {
     lines: usize,
     mode_name: &'static str,
     dirty: bool,
-    graph: Option<(Vec<f32>, f64, [u8; 3])>,
+    graph: Option<(Vec<f32>, f64, [u8; 3], Vec<SweepPart>)>,
     level: f32,
     status: String,
     last_ui: Instant,
@@ -255,15 +274,27 @@ impl Session {
             }
         }
 
+        // 音声の記録(入力そのまま)用に、元の音声を取っておく。デコードとレベルメーターは、入力レベルを掛けた音声で行う
+        let raw = samples;
+        let db10 = self.ctl.rx_gain_db10.load(Ordering::Relaxed);
+        let scaled: Vec<f32>;
+        let samples: &[f32] = if db10 != 0 {
+            let g = 10f32.powf(db10 as f32 / 200.0);
+            scaled = raw.iter().map(|x| x * g).collect();
+            &scaled
+        } else {
+            raw
+        };
+
         let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
         let lvl = ((20.0 * (rms + 1e-9).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
         self.level = self.level * 0.6 + lvl * 0.4;
 
         // 音声の記録(入力そのまま)。画像1枚ぶんを、保存時にwavにする
         if let Some(r) = self.rec.as_mut() {
-            r.extend_from_slice(samples);
+            r.extend_from_slice(raw);
         }
-        self.pre.extend(samples.iter().copied());
+        self.pre.extend(raw.iter().copied());
         let cap = (PRE_ROLL_S * self.fs) as usize;
         if self.pre.len() > cap {
             self.pre.drain(..self.pre.len() - cap);
@@ -319,9 +350,9 @@ impl Session {
                     self.start_finish(true);
                     force = true;
                 }
-                Event::Sweep { freqs, span_s, color } => {
+                Event::Sweep { freqs, span_s, color, parts } => {
                     // 1ライン(または1色)ぶんがそろった時点で、グラフを一気に書き換える
-                    self.graph = Some((freqs, span_s, color));
+                    self.graph = Some((freqs, span_s, color, parts));
                     force = true;
                 }
             }
@@ -406,7 +437,7 @@ impl Session {
             None
         };
         // グラフは新しい掃引が届いたときだけ作り直す
-        let graph = self.graph.take().map(|(f, span, color)| (render_graph(&f, color), span * 1000.0));
+        let graph = self.graph.take().map(|(f, span, color, parts)| (render_graph(&f, color, &parts), span * 1000.0, parts));
         let status = self.status.clone();
         let level = self.level;
         let mon = self.mon.take();
@@ -428,8 +459,13 @@ impl Session {
             if let Some(b) = buf {
                 ui.set_picture(Image::from_rgb8(b));
             }
-            if let Some((g, span_ms)) = graph {
+            if let Some((g, span_ms, parts)) = graph {
                 ui.set_graph(Image::from_rgb8(g));
+                let model: Vec<GraphPart> = parts
+                    .iter()
+                    .map(|p| GraphPart { x: p.x0 * GW as f32, w: (p.x1 - p.x0) * GW as f32, name: p.name.into() })
+                    .collect();
+                ui.set_graph_parts(ModelRc::new(VecModel::from(model)));
                 ui.set_span_end(format!("{span_ms:.1} ms").into());
                 ui.set_span_mid(format!("{:.1} ms", span_ms / 2.0).into());
             }
@@ -480,9 +516,28 @@ mod tests {
     }
 
     #[test]
+    fn rx_level_slider_maps_to_db() {
+        assert_eq!(level_to_db10(0.5), 0);
+        assert_eq!(level_to_db10(1.0), 200);
+        assert_eq!(level_to_db10(0.0), -200);
+    }
+
+    #[test]
+    fn part_boundaries_are_drawn_as_thin_lines() {
+        let f = vec![1900.0f32; 650];
+        let parts = vec![SweepPart { x0: 0.0, x1: 0.1, name: "同期" }, SweepPart { x0: 0.1, x1: 0.5, name: "G" }];
+        let g = render_graph(&f, [90, 255, 120], &parts);
+        let px = g.as_slice();
+        // 0.1 → 65列め、0.5 → 325列め に、縦の薄い線(トレースのない高さで確かめる)
+        assert_eq!(px[(GH - 1) * GW + 65], Rgb8Pixel { r: 58, g: 58, b: 78 });
+        assert_eq!(px[(GH - 1) * GW + 325], Rgb8Pixel { r: 58, g: 58, b: 78 });
+        assert_ne!(px[(GH - 1) * GW + 100], Rgb8Pixel { r: 58, g: 58, b: 78 });
+    }
+
+    #[test]
     fn graph_draws_trace_at_frequency() {
         let c = [10, 200, 30];
-        let g = render_graph(&[1200.0, 1200.0, 2500.0], c);
+        let g = render_graph(&[1200.0, 1200.0, 2500.0], c, &[]);
         let px = g.as_slice();
         let col = Rgb8Pixel { r: 10, g: 200, b: 30 };
         assert_eq!(px[104 * GW], col); // x=0, 1200Hz

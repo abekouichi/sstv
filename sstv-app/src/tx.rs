@@ -2,7 +2,7 @@
 //! 画像入力のときは、いま送信している行に白い横線を重ねて表示する。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,12 +27,35 @@ pub enum TxOutput {
     Wav(PathBuf),
 }
 
+/// 送信中でも変えられる設定(出力レベル・モニター)
+pub struct TxLive {
+    /// 出力レベル 0..1(f32 のビット列)
+    gain: AtomicU32,
+    pub monitor: AtomicBool,
+}
+
+impl Default for TxLive {
+    fn default() -> Self {
+        Self { gain: AtomicU32::new(1.0f32.to_bits()), monitor: AtomicBool::new(false) }
+    }
+}
+
+impl TxLive {
+    pub fn set_gain(&self, g: f32) {
+        self.gain.store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+}
+
 pub struct TxJob {
     pub input: TxInput,
     pub mode: Mode,
     pub output: TxOutput,
     /// LINEアウトのときだけ使う。None なら PTT は手動
     pub ptt: Option<PttCfg>,
+    pub live: Arc<TxLive>,
 }
 
 /// 画像を読み込み、モードの大きさに合わせる(中央を切り出して縦横比を保つ)
@@ -261,15 +284,19 @@ fn run_inner(job: &TxJob, stop: &Arc<AtomicBool>, ui: &Ui) -> Result<String, Str
             let pos = Arc::new(AtomicUsize::new(0));
             // PTTが入るまで(armed になるまで)は無音を出し続ける
             let armed = Arc::new(AtomicBool::new(false));
+            let live = job.live.clone();
             let stream = match fmt {
-                SampleFormat::F32 => build_output::<f32>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone()),
-                SampleFormat::I16 => build_output::<i16>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone()),
-                SampleFormat::U16 => build_output::<u16>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone()),
-                SampleFormat::I32 => build_output::<i32>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone()),
+                SampleFormat::F32 => build_output::<f32>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone(), live.clone(), None),
+                SampleFormat::I16 => build_output::<i16>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone(), live.clone(), None),
+                SampleFormat::U16 => build_output::<u16>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone(), live.clone(), None),
+                SampleFormat::I32 => build_output::<i32>(&dev, &cfg, ch, data.clone(), pos.clone(), armed.clone(), live.clone(), None),
                 other => return Err(format!("未対応のサンプル形式: {other:?}")),
             }
             .map_err(|e| format!("出力ストリームを開けません: {e}"))?;
             stream.play().map_err(|e| e.to_string())?;
+            // モニター: パソコンの標準の出力デバイス(スピーカー・ヘッドホン)でも、同じ音を鳴らす。
+            // 送信先と同じデバイスなら、音が二重になるので作らない。オン/オフは送信中でも切り替えられる
+            let _monitor = open_monitor(&dev, &data, rate, &pos, &armed, &live);
 
             // CI-V で PTT ON。以降は正常終了・停止・エラーのどれでも、ptt が Drop されて受信に戻る
             let ptt = match &job.ptt {
@@ -311,6 +338,47 @@ fn run_inner(job: &TxJob, stop: &Arc<AtomicBool>, ui: &Ui) -> Result<String, Str
     }
 }
 
+/// モニター用の出力ストリームを開く(開けなければ None。送信には影響しない)。
+/// 位置は、送信側の再生位置(pos)に、サンプルレートの比を掛けて合わせる
+fn open_monitor(
+    main_dev: &cpal::Device,
+    data: &Arc<Vec<f32>>,
+    rate: u32,
+    pos: &Arc<AtomicUsize>,
+    armed: &Arc<AtomicBool>,
+    live: &Arc<TxLive>,
+) -> Option<cpal::Stream> {
+    let dev = cpal::default_host().default_output_device()?;
+    if dev.name().ok() == main_dev.name().ok() {
+        return None;
+    }
+    let supported = dev.default_output_config().ok()?;
+    let mrate = supported.sample_rate().0;
+    let fmt = supported.sample_format();
+    let cfg: cpal::StreamConfig = supported.into();
+    let ch = cfg.channels as usize;
+    let mdata = Arc::new(resample(data, rate, mrate));
+    let mon = Some(MonitorSync { main_pos: pos.clone(), main_rate: rate, my_rate: mrate });
+    let s = match fmt {
+        SampleFormat::F32 => build_output::<f32>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
+        SampleFormat::I16 => build_output::<i16>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
+        SampleFormat::U16 => build_output::<u16>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
+        SampleFormat::I32 => build_output::<i32>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
+        _ => return None,
+    }
+    .ok()?;
+    s.play().ok()?;
+    Some(s)
+}
+
+/// モニター側が、送信側の再生位置に合わせるための情報
+struct MonitorSync {
+    main_pos: Arc<AtomicUsize>,
+    main_rate: u32,
+    my_rate: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_output<T>(
     dev: &cpal::Device,
     cfg: &cpal::StreamConfig,
@@ -318,6 +386,8 @@ fn build_output<T>(
     data: Arc<Vec<f32>>,
     pos: Arc<AtomicUsize>,
     armed: Arc<AtomicBool>,
+    live: Arc<TxLive>,
+    monitor: Option<MonitorSync>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: SizedSample + cpal::FromSample<f32>,
@@ -325,14 +395,19 @@ where
     dev.build_output_stream(
         cfg,
         move |out: &mut [T], _| {
-            if !armed.load(Ordering::Relaxed) {
+            if !armed.load(Ordering::Relaxed) || (monitor.is_some() && !live.monitor.load(Ordering::Relaxed)) {
                 out.iter_mut().for_each(|o| *o = T::from_sample(0.0));
                 return;
             }
-            let mut p = pos.load(Ordering::Relaxed);
+            let gain = live.gain();
+            // 送信側(monitor = None)は自分で位置を進める。モニター側は、送信側の位置から決める
+            let mut p = match &monitor {
+                Some(m) => (m.main_pos.load(Ordering::Relaxed) as u64 * m.my_rate as u64 / m.main_rate.max(1) as u64) as usize,
+                None => pos.load(Ordering::Relaxed),
+            };
             for frame in out.chunks_mut(ch) {
                 let v = if p < data.len() {
-                    let v = data[p];
+                    let v = data[p] * gain;
                     p += 1;
                     v
                 } else {
@@ -343,7 +418,9 @@ where
                     *o = s;
                 }
             }
-            pos.store(p, Ordering::Relaxed);
+            if monitor.is_none() {
+                pos.store(p, Ordering::Relaxed);
+            }
         },
         |e| eprintln!("audio error: {e}"),
         None,
@@ -368,6 +445,17 @@ mod tests {
         let starts = vec![1000, 1000, 2000, 2000];
         assert_eq!(current_rows(&starts, 1500, Mode::Pd120), Some((0, 1)));
         assert_eq!(current_rows(&starts, 2500, Mode::Pd120), Some((2, 3)));
+    }
+
+    #[test]
+    fn live_gain_is_clamped() {
+        let l = TxLive::default();
+        assert_eq!(l.gain(), 1.0);
+        l.set_gain(0.4);
+        assert_eq!(l.gain(), 0.4);
+        l.set_gain(3.0);
+        assert_eq!(l.gain(), 1.0);
+        assert!(!l.monitor.load(Ordering::Relaxed));
     }
 
     #[test]

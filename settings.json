@@ -22,15 +22,30 @@
   ],
   "denoise": true,
   "save_audio": false,
+  "rx_level": 0.0,
+  "tx_level": 0.5269231,
+  "tx_monitor": false,
+  "text_fonts": [
+    "Meiryo",
+    "Meiryo",
+    "Meiryo",
+    "Meiryo"
+  ],
+  "text_sizes": [
+    53.0,
+    54.0,
+    25.0,
+    25.0
+  ],
   "dsp": {
-    "dc": true,
+    "dc": false,
     "dc_amt": 0.47457626,
     "lms": true,
     "lms_amt": 0.5,
     "vis_soft": true,
     "vis_amt": 0.5,
     "pll_adapt": true,
-    "pll_amt": 0.5046296,
+    "pll_amt": 0.50258946,
     "avg": true,
     "avg_amt": 0.5,
     "fo": true,

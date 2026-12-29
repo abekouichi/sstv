@@ -187,7 +187,8 @@ pub enum Event {
     ImageAborted { lines: usize },
     /// 周波数グラフ用の掃引1回ぶん(set_sweep で有効にしたときだけ出る)。
     /// freqs は SWEEP_COLS 列を全幅とした左詰めの平均周波数、span_s は全幅の時間
-    Sweep { freqs: Vec<f32>, span_s: f64, color: [u8; 3] },
+    /// parts = 区間の名前と位置(グラフの全幅に対する割合)。同期・G・B・R・Y・R-Y・B-Y の区切り表示用
+    Sweep { freqs: Vec<f32>, span_s: f64, color: [u8; 3], parts: Vec<SweepPart> },
 }
 
 /// 同期モニター用: 受信の状態
@@ -304,6 +305,50 @@ pub enum SweepKind {
     Color,
 }
 
+/// グラフ上の区間(同期・G・B・R・Y・R-Y・B-Y)の名前と位置。x0, x1 = 全幅に対する割合(0..1)
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweepPart {
+    pub x0: f32,
+    pub x1: f32,
+    pub name: &'static str,
+}
+
+/// 1行の各部分(名前, 開始, 長さ)。時刻は、同期パルスの先頭を 0 とした秒。
+/// Scottie は、同期が行の途中(B のあと、R の前)にあるので、G・B の開始が負になる。
+/// odd = Robot36 の奇数行(色差が B-Y)
+fn line_parts(mode: Mode, odd: bool) -> Vec<(&'static str, f64, f64)> {
+    let sync = mode.sync_len();
+    let s = mode.scan();
+    match mode {
+        Mode::MartinM1 | Mode::MartinM2 => vec![
+            ("同期", 0.0, sync),
+            ("G", sync + MARTIN_SEP, s),
+            ("B", sync + 2.0 * MARTIN_SEP + s, s),
+            ("R", sync + 3.0 * MARTIN_SEP + 2.0 * s, s),
+        ],
+        Mode::ScottieS1 | Mode::ScottieS2 | Mode::ScottieDx => vec![
+            ("G", -(2.0 * s + SCOTTIE_SEP), s),
+            ("B", -s, s),
+            ("同期", 0.0, SCOTTIE_SYNC),
+            ("R", SCOTTIE_SYNC + SCOTTIE_SEP, s),
+        ],
+        Mode::Robot36 => vec![("同期", 0.0, sync), ("Y", sync + 0.003, 0.088), (if odd { "B-Y" } else { "R-Y" }, sync + 0.097, 0.044)],
+        Mode::Robot72 => vec![("同期", 0.0, sync), ("Y", sync + 0.003, 0.138), ("R-Y", sync + 0.147, 0.069), ("B-Y", sync + 0.222, 0.069)],
+        Mode::Pd120 | Mode::Pd180 => {
+            let y0 = PD_SYNC + PD_PORCH;
+            vec![("同期", 0.0, PD_SYNC), ("Y", y0, s), ("R-Y", y0 + s, s), ("B-Y", y0 + 2.0 * s, s), ("Y", y0 + 3.0 * s, s)]
+        }
+    }
+}
+
+/// 1ラインの表示の始まり(同期パルスの先頭から見た秒)。Scottie だけ、同期の前から始める
+fn line_start(mode: Mode) -> f64 {
+    match mode {
+        Mode::ScottieS1 | Mode::ScottieS2 | Mode::ScottieDx => -(2.0 * (mode.scan() + SCOTTIE_SEP)),
+        _ => 0.0,
+    }
+}
+
 struct Seg {
     off: f64,
     len: f64,
@@ -321,7 +366,7 @@ const C_C: [u8; 3] = [220, 170, 255];
 fn segments(mode: Mode, kind: SweepKind) -> (Vec<Seg>, f64) {
     let line = mode.line_len();
     if kind == SweepKind::Line {
-        return (vec![Seg { off: 0.0, len: line, color: C_LINE }], line);
+        return (vec![Seg { off: line_start(mode), len: line, color: C_LINE }], line);
     }
     let s = mode.scan();
     let g = |off: f64, len: f64, color: [u8; 3]| Seg { off, len, color };
@@ -332,9 +377,9 @@ fn segments(mode: Mode, kind: SweepKind) -> (Vec<Seg>, f64) {
             vec![g(0.0, a, C_G), g(a, b, C_B), g(a + b, b, C_R)]
         }
         Mode::ScottieS1 | Mode::ScottieS2 | Mode::ScottieDx => {
-            let a = SCOTTIE_SYNC + SCOTTIE_SEP + s; // 同期+区切り+R
+            // 行の順(G → B → 同期 → R)で、同期の前の G・B から始める
             let b = SCOTTIE_SEP + s;
-            vec![g(0.0, a, C_R), g(a, b, C_G), g(a + b, b, C_B)]
+            vec![g(-2.0 * b, b, C_G), g(-b, b, C_B), g(0.0, SCOTTIE_SYNC + SCOTTIE_SEP + s, C_R)]
         }
         Mode::Robot36 => vec![g(0.0, 0.100, C_Y), g(0.100, 0.050, C_C)],
         Mode::Robot72 => vec![g(0.0, 0.150, C_Y), g(0.150, 0.075, C_R), g(0.225, 0.075, C_B)],
@@ -785,9 +830,7 @@ impl StreamDecoder {
             return;
         };
         let fs = self.fs;
-        if t < self.tr.base {
-            next = segs.len(); // 古すぎてデータが残っていない
-        }
+        let mode = self.trace_mode();
         while next < segs.len() {
             let sg = &segs[next];
             let start = t as f64 + sg.off * fs;
@@ -795,12 +838,25 @@ impl StreamDecoder {
             if (self.tr.total as f64) <= end + 1.0 {
                 break;
             }
+            if start < self.tr.base as f64 {
+                next += 1; // 古すぎてデータが残っていない
+                continue;
+            }
             let colw = axis * fs / SWEEP_COLS as f64;
             let n = (((sg.len / axis) * SWEEP_COLS as f64).round() as usize).clamp(1, SWEEP_COLS);
             let freqs: Vec<f32> = (0..n)
                 .map(|i| self.tr.mean(start + i as f64 * colw, start + (i + 1) as f64 * colw) as f32)
                 .collect();
-            events.push(Event::Sweep { freqs, span_s: axis, color: sg.color });
+            // 区間の名前と位置(この区間に入る部分だけ)
+            let odd = mode == Mode::Robot36 && self.tr.mean(t as f64 + (0.009 + 0.092) * fs, t as f64 + (0.009 + 0.0945) * fs) - self.fo_corr() > 1900.0;
+            let parts: Vec<SweepPart> = line_parts(mode, odd)
+                .into_iter()
+                .filter_map(|(name, p0, plen)| {
+                    let (a, b) = (p0.max(sg.off), (p0 + plen).min(sg.off + sg.len));
+                    (b - a > 1e-6).then(|| SweepPart { x0: ((a - sg.off) / axis) as f32, x1: ((b - sg.off) / axis) as f32, name })
+                })
+                .collect();
+            events.push(Event::Sweep { freqs, span_s: axis, color: sg.color, parts });
             next += 1;
         }
         self.sweep_cycle = Some((t, next));

@@ -203,6 +203,8 @@ fn find_guide() -> Option<PathBuf> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Linux(Wayland)では、ウィンドウのアイコンは「アプリID」と同名の .desktop ファイルから決まる(同梱の sstv.desktop)
+    let _ = slint::set_xdg_app_id("sstv");
     let ui = MainWindow::new()?;
 
     // 入力デバイス一覧(ライン入力用)
@@ -249,6 +251,12 @@ fn main() -> Result<(), slint::PlatformError> {
         show_settings(&ui, &st);
         show_dsp(&ui, &st.dsp);
         *ctl.dsp.lock().unwrap() = st.dsp.into();
+        ui.set_rx_level(st.rx_level);
+        ctl.rx_gain_db10.store(session::level_to_db10(st.rx_level), Ordering::Relaxed);
+        ui.set_tx_level(st.tx_level);
+        ui.set_tx_monitor(st.tx_monitor);
+        ctl.tx.set_gain(st.tx_level);
+        ctl.tx.monitor.store(st.tx_monitor, Ordering::Relaxed);
         set_text_history(&ui, &st);
         history::load_dir_async(PathBuf::from(&st.save_dir), ui.as_weak());
         templates::load_async(PathBuf::from(&st.template_dir), ui.as_weak());
@@ -261,6 +269,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut ed = editor.borrow_mut();
         let fam: Vec<SharedString> = ed.fonts.families().iter().map(|f| SharedString::from(f.as_str())).collect();
         ui.set_tx_fonts(ModelRc::new(VecModel::from(fam)));
+        // 前回のフォントと文字の大きさ(256ラインの画像での大きさ。いまのモードの高さに換算)
+        {
+            let st = ctl.settings.lock().unwrap();
+            let k = ed.mode.height() as f32 / 256.0;
+            for i in 0..4 {
+                if let Some(name) = st.text_fonts.get(i) {
+                    if ed.fonts.families().iter().any(|f| f == name) {
+                        ed.items[i].font = name.clone();
+                    }
+                }
+                if let Some(&s) = st.text_sizes.get(i) {
+                    if s.is_finite() && s >= 1.0 {
+                        ed.items[i].size = (s * k).round().clamp(6.0, 200.0);
+                    }
+                }
+            }
+        }
         write_fields(&ui, &ed);
         render_tx(&ui, &mut ed);
     }
@@ -456,11 +481,22 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_tx_fields_changed({
         let weak = ui.as_weak();
         let editor = editor.clone();
+        let ctl = ctl.clone();
         move || {
             let ui = weak.unwrap();
             let mut ed = editor.borrow_mut();
             read_fields(&ui, &mut ed);
             render_tx(&ui, &mut ed);
+            // フォントと大きさが変わったら保存する(文字そのものは、送信したときに履歴へ入る)
+            let k = 256.0 / ed.mode.height() as f32;
+            let fonts: Vec<String> = ed.items.iter().map(|it| it.font.clone()).collect();
+            let sizes: Vec<f32> = ed.items.iter().map(|it| (it.size * k).round()).collect();
+            let mut st = ctl.settings.lock().unwrap();
+            if st.text_fonts != fonts || st.text_sizes != sizes {
+                st.text_fonts = fonts;
+                st.text_sizes = sizes;
+                st.save();
+            }
         }
     });
 
@@ -561,6 +597,39 @@ fn main() -> Result<(), slint::PlatformError> {
         move |typed| {
             if let Some(ui) = weak.upgrade() {
                 savedlg::commit(&ui, typed.as_str());
+            }
+        }
+    });
+
+    // 受信の入力レベル(スライダー)。動かすたびに反映し、離したときに保存する
+    ui.on_rx_level_changed({
+        let weak = ui.as_weak();
+        let ctl = ctl.clone();
+        move |commit| {
+            let ui = weak.unwrap();
+            let v = ui.get_rx_level();
+            ctl.rx_gain_db10.store(session::level_to_db10(v), Ordering::Relaxed);
+            let mut st = ctl.settings.lock().unwrap();
+            st.rx_level = v;
+            if commit {
+                st.save();
+            }
+        }
+    });
+    // 送信の出力レベル・モニター(送信中でも変えられる)
+    ui.on_tx_live_changed({
+        let weak = ui.as_weak();
+        let ctl = ctl.clone();
+        move |commit| {
+            let ui = weak.unwrap();
+            let (v, m) = (ui.get_tx_level(), ui.get_tx_monitor());
+            ctl.tx.set_gain(v);
+            ctl.tx.monitor.store(m, Ordering::Relaxed);
+            let mut st = ctl.settings.lock().unwrap();
+            st.tx_level = v;
+            st.tx_monitor = m;
+            if commit {
+                st.save();
             }
         }
     });
@@ -760,7 +829,7 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 None
             };
-            let job = TxJob { input, mode: Mode::ALL[ui.get_tx_mode_index().clamp(0, 8) as usize], output, ptt };
+            let job = TxJob { input, mode: Mode::ALL[ui.get_tx_mode_index().clamp(0, 8) as usize], output, ptt, live: ctl.tx.clone() };
 
             let stop = Arc::new(AtomicBool::new(false));
             *tx_current.borrow_mut() = Some(stop.clone());
