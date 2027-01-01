@@ -9,10 +9,42 @@ use std::collections::VecDeque;
 use crate::demod::FmDemod;
 use crate::dsp::{DspConfig, Front};
 
-/// 同期が連続してこの回数見つからなければ受信中断
-const MAX_MISSED: usize = 8;
-/// 信頼度PLLがオンのとき: 同期が切れても、これだけ予測位置で受信を続ける(行)
-const MAX_MISSED_HOLD: usize = 40;
+/// 受信中に新しいヘッダ(リーダー+VIS)とみなす、リーダー音1つの最短の長さ[s]
+const NEW_LEADER_MIN: f64 = 0.25;
+/// 同じく、VISの各ビットに求める 1100/1300Hz の偏り(画像を誤ってヘッダとみなさないため)
+const NEW_VIS_CONF: f64 = 0.3;
+/// 別モードとみなすのに必要な、等間隔の同期パルスの間隔の数
+const OTHER_INTERVALS: usize = 5;
+
+/// 同期パルスが実際にあるとみなす、1200Hz の単一トーンらしさの下限(0..1)。
+/// 実測: ノイズだけなら平均 0.02〜0.13、信号は S/N -3dB でもおおむね 0.3 以上
+const SYNC_PURITY: f64 = 0.25;
+
+/// 受信を途中で打ち切る条件
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AbortRules {
+    /// 受信中に、新しいリーダー+VISや、明らかに別のモードの同期を受けたら中断する
+    pub other_signal: bool,
+    /// 同期信号がこの秒数だけ連続して見つからなければ中断する(None = 中断しない)
+    pub sync_loss_s: Option<f32>,
+}
+
+impl Default for AbortRules {
+    fn default() -> Self {
+        Self { other_signal: true, sync_loss_s: Some(10.0) }
+    }
+}
+
+/// 受信を中断した理由
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AbortReason {
+    /// 新しいヘッダ(リーダー+VIS)を受けた
+    NewHeader,
+    /// 別のモードの周期の同期が続いた
+    OtherMode(Mode),
+    /// 同期が連続して途絶えた
+    SyncLost,
+}
 
 /// リーダー検出: 平均をとる窓[s]と、1900Hz からの許容[Hz]、単一トーンらしさ(コヒーレンス)の下限
 const LEADER_WIN: f64 = 0.008;
@@ -183,8 +215,8 @@ pub enum Event {
     Line { y: usize, rgb: Vec<u8> },
     /// 全行受信完了
     ImageDone,
-    /// 同期を見失って中断
-    ImageAborted { lines: usize },
+    /// 途中で中断(条件は AbortRules)
+    ImageAborted { lines: usize, reason: AbortReason },
     /// 周波数グラフ用の掃引1回ぶん(set_sweep で有効にしたときだけ出る)。
     /// freqs は SWEEP_COLS 列を全幅とした左詰めの平均周波数、span_s は全幅の時間
     /// parts = 区間の名前と位置(グラフの全幅に対する割合)。同期・G・B・R・Y・R-Y・B-Y の区切り表示用
@@ -321,7 +353,7 @@ fn line_parts(mode: Mode, odd: bool) -> Vec<(&'static str, f64, f64)> {
     let s = mode.scan();
     match mode {
         Mode::MartinM1 | Mode::MartinM2 => vec![
-            ("同期", 0.0, sync),
+            ("Sync", 0.0, sync),
             ("G", sync + MARTIN_SEP, s),
             ("B", sync + 2.0 * MARTIN_SEP + s, s),
             ("R", sync + 3.0 * MARTIN_SEP + 2.0 * s, s),
@@ -329,14 +361,14 @@ fn line_parts(mode: Mode, odd: bool) -> Vec<(&'static str, f64, f64)> {
         Mode::ScottieS1 | Mode::ScottieS2 | Mode::ScottieDx => vec![
             ("G", -(2.0 * s + SCOTTIE_SEP), s),
             ("B", -s, s),
-            ("同期", 0.0, SCOTTIE_SYNC),
+            ("Sync", 0.0, SCOTTIE_SYNC),
             ("R", SCOTTIE_SYNC + SCOTTIE_SEP, s),
         ],
-        Mode::Robot36 => vec![("同期", 0.0, sync), ("Y", sync + 0.003, 0.088), (if odd { "B-Y" } else { "R-Y" }, sync + 0.097, 0.044)],
-        Mode::Robot72 => vec![("同期", 0.0, sync), ("Y", sync + 0.003, 0.138), ("R-Y", sync + 0.147, 0.069), ("B-Y", sync + 0.222, 0.069)],
+        Mode::Robot36 => vec![("Sync", 0.0, sync), ("Y", sync + 0.003, 0.088), (if odd { "B-Y" } else { "R-Y" }, sync + 0.097, 0.044)],
+        Mode::Robot72 => vec![("Sync", 0.0, sync), ("Y", sync + 0.003, 0.138), ("R-Y", sync + 0.147, 0.069), ("B-Y", sync + 0.222, 0.069)],
         Mode::Pd120 | Mode::Pd180 => {
             let y0 = PD_SYNC + PD_PORCH;
-            vec![("同期", 0.0, PD_SYNC), ("Y", y0, s), ("R-Y", y0 + s, s), ("B-Y", y0 + 2.0 * s, s), ("Y", y0 + 3.0 * s, s)]
+            vec![("Sync", 0.0, PD_SYNC), ("Y", y0, s), ("R-Y", y0 + s, s), ("B-Y", y0 + 2.0 * s, s), ("Y", y0 + 3.0 * s, s)]
         }
     }
 }
@@ -484,6 +516,20 @@ impl Track {
         (re * re + im * im) / ((ib - ia) as f64 * e)
     }
 
+    /// 区間 [a, b) が周波数 f[Hz] の単一トーンである度合い(0..1)
+    fn tone_purity(&self, a: f64, b: f64, f: f64) -> f64 {
+        let (ia, ib) = self.range(a, b);
+        if ib <= ia {
+            return 0.0;
+        }
+        let e = self.pe[ib - self.base] - self.pe[ia - self.base];
+        if e <= 1e-18 {
+            return 0.0;
+        }
+        let m = self.tone_mag(a, b, f) * (ib - ia) as f64;
+        m * m / ((ib - ia) as f64 * e)
+    }
+
     /// 区間 [a, b) の周波数 f[Hz] の成分の大きさ(直接計算。VISのビット判定用)
     fn tone_mag(&self, a: f64, b: f64, f: f64) -> f64 {
         let (ia, ib) = self.range(a, b);
@@ -619,6 +665,18 @@ pub struct StreamDecoder {
     fo_est: f64,
     fo_n: usize,
     last_score: f64,
+    // 中断の条件と、受信中の監視
+    rules: AbortRules,
+    /// 受信中に見つけた新しいヘッダの候補(VISのデータがそろうのを待つ)
+    new_header: Option<f64>,
+    pulse_scan: usize,
+    pulse_low: Option<usize>,
+    /// 受信中の同期パルス(1200Hz)の開始位置
+    pulses: VecDeque<usize>,
+    /// 直近の行の、同期区間の 1200Hz の純度
+    purity: VecDeque<f64>,
+    /// 同期が途絶している行数(同期の周期の数)
+    lost: usize,
 }
 
 
@@ -655,7 +713,27 @@ impl StreamDecoder {
             fo_est: 0.0,
             fo_n: 0,
             last_score: 0.0,
+            rules: AbortRules::default(),
+            new_header: None,
+            pulse_scan: 0,
+            pulse_low: None,
+            pulses: VecDeque::new(),
+            purity: VecDeque::new(),
+            lost: 0,
         }
+    }
+
+    /// 受信中に、同期が途絶している秒数
+    pub fn sync_lost_s(&self) -> f32 {
+        match self.state {
+            State::Image { per, .. } => (self.lost as f64 * per / self.fs) as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// 受信を中断する条件。受信中でも変えられる
+    pub fn set_abort(&mut self, rules: AbortRules) {
+        self.rules = rules;
     }
 
     /// 補助処理(DC除去・LMSノッチ・VISソフト判定・信頼度PLL)の設定。受信中でも変えられる
@@ -864,6 +942,18 @@ impl StreamDecoder {
 
     /// リーダー・ブレーク・リーダーを探す。見つかって Vis に遷移したら true
     fn scan_leader(&mut self, events: &mut Vec<Event>) -> bool {
+        let Some((t0, _)) = self.next_leader_pair(self.tr.total) else {
+            return false;
+        };
+        self.state = State::Vis { t0 };
+        events.push(Event::LeaderDetected);
+        self.vis_status = VisStatus::Reading;
+        true
+    }
+
+    /// limit(サンプル位置)までを調べて、次の「リーダー・ブレーク・リーダー」を返す。
+    /// 戻り値 = (VISのスタートビットの位置, 短いほうのリーダーの長さ[s])
+    fn next_leader_pair(&mut self, limit: usize) -> Option<(f64, f64)> {
         let fs = self.fs;
         // 判定は LEADER_WIN[s] の窓の平均周波数で行う(雑音に強くするため長めの窓)。
         // 窓が長いほど、ブレイク(1200Hz 10ms)や終端でラン(連続して1900Hzの区間)が早く切れる:
@@ -874,7 +964,8 @@ impl StreamDecoder {
         let min_run = (0.15 * fs) as usize;
         let max_dip = (0.003 * fs) as usize; // これより短い途切れ(雑音)はランの中に含める
         let half = (0.5 * w).ceil() as usize + 1;
-        while self.scan_pos + half < self.tr.total {
+        self.scan_pos = self.scan_pos.max(self.tr.base);
+        while self.scan_pos < limit && self.scan_pos + half < self.tr.total {
             let i = self.scan_pos;
             self.scan_pos += 1;
             let a = i as f64 - 0.5 * w;
@@ -903,16 +994,121 @@ impl StreamDecoder {
                         // このランは次の組の「リーダー1」になりうるので覚えておく
                         // (偽の組だった場合に、本物の組を取り逃がさないため)
                         self.prev_run = Some((s, end));
-                        self.state = State::Vis { t0: end as f64 + early * fs };
-                        events.push(Event::LeaderDetected);
-                        self.vis_status = VisStatus::Reading;
-                        return true;
+                        let shorter = (p.1 - p.0).min(end - s) as f64 / fs;
+                        return Some((end as f64 + early * fs, shorter));
                     }
                 }
                 self.prev_run = Some((s, end));
             }
         }
-        false
+        None
+    }
+
+    /// t0 から始まる VIS が、まちがいなく正しい形か(受信中の誤判定を防ぐため、厳しく調べる)
+    fn is_clear_header(&self, t0: f64) -> bool {
+        let fs = self.fs;
+        let tone = |a: f64, f: f64| self.tr.tone_mag(t0 + (a + 0.005) * fs, t0 + (a + 0.025) * fs, f);
+        // スタートビットとストップビットは 1200Hz
+        let is_1200 = |a: f64| [1500.0, 1900.0, 2300.0].iter().all(|&f| tone(a, 1200.0) > tone(a, f));
+        if !is_1200(0.0) || !is_1200(0.270) {
+            return false;
+        }
+        let mut bits = [0u8; 8];
+        for (k, bit) in bits.iter_mut().enumerate() {
+            let a = 0.030 * (1.0 + k as f64);
+            let (one, zero) = (tone(a, 1100.0), tone(a, 1300.0));
+            if (one - zero).abs() / (one + zero + 1e-12) < NEW_VIS_CONF || one.max(zero) < tone(a, 1900.0) {
+                return false;
+            }
+            *bit = (one > zero) as u8;
+        }
+        bits.iter().sum::<u8>() % 2 == 0 && Mode::from_vis(vis_of(&bits)).is_some()
+    }
+
+    /// limit までの同期パルス(1200Hz が 3〜25ms)の位置を記録する
+    fn collect_pulses(&mut self, limit: usize) {
+        let fs = self.fs;
+        let h = 0.0008 * fs;
+        let half = h.ceil() as usize + 1;
+        self.pulse_scan = self.pulse_scan.max(self.tr.base);
+        while self.pulse_scan < limit && self.pulse_scan + half < self.tr.total {
+            let n = self.pulse_scan;
+            self.pulse_scan += 1;
+            let low = self.tr.mean(n as f64 - h, n as f64 + h) < 1350.0 + self.fo_est;
+            match (low, self.pulse_low) {
+                (true, None) => self.pulse_low = Some(n),
+                (false, Some(start)) => {
+                    self.pulse_low = None;
+                    let len = (n - start) as f64 / fs;
+                    if (0.003..0.025).contains(&len) {
+                        self.pulses.push_back(start);
+                        while self.pulses.len() > OTHER_INTERVALS + 1 {
+                            self.pulses.pop_front();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 直近の同期パルスが、いまのモードとは明らかに違う周期で並んでいれば、そのモード
+    fn other_mode(&self, cur: Mode) -> Option<Mode> {
+        // いまのモードの同期が取れている間は、判定しない
+        let recent: Vec<bool> = self.sync_hist.iter().rev().take(8).copied().collect();
+        if recent.len() < 8 || recent.iter().filter(|&&f| f).count() > 3 {
+            return None;
+        }
+        if self.pulses.len() <= OTHER_INTERVALS {
+            return None;
+        }
+        let gaps: Vec<f64> = self.pulses.iter().zip(self.pulses.iter().skip(1)).map(|(a, b)| (b - a) as f64 / self.fs).collect();
+        Mode::ALL.into_iter().find(|m| {
+            let len = m.line_len();
+            (len / cur.line_len() - 1.0).abs() > 0.03 && gaps.iter().all(|g| (g / len - 1.0).abs() < 0.01)
+        })
+    }
+
+    /// 受信中の監視。新しいヘッダや別モードがあれば中断して Some(進んだか) を返す
+    fn watch_other(&mut self, mode: Mode, n: usize, limit: usize, events: &mut Vec<Event>) -> Option<bool> {
+        while self.new_header.is_none() {
+            let Some((t0, shorter)) = self.next_leader_pair(limit) else { break };
+            if shorter >= NEW_LEADER_MIN {
+                // 画像の中の一様な灰色も 1900Hz なので、VISまで確かめる
+                if (self.tr.total as f64) < t0 + 0.305 * self.fs {
+                    self.new_header = Some(t0);
+                } else if self.is_clear_header(t0) {
+                    self.new_header = Some(t0);
+                }
+            }
+        }
+        if let Some(t0) = self.new_header {
+            if (self.tr.total as f64) < t0 + 0.305 * self.fs {
+                return Some(false); // VISがそろうまで待つ
+            }
+            self.new_header = None;
+            if self.is_clear_header(t0) {
+                self.abort(n, AbortReason::NewHeader, events);
+                // 新しい画像を、そのまま受信する
+                self.scan_pos = t0 as usize;
+                self.state = State::Vis { t0 };
+                events.push(Event::LeaderDetected);
+                self.vis_status = VisStatus::Reading;
+                return Some(true);
+            }
+        }
+        self.collect_pulses(limit);
+        if let Some(other) = self.other_mode(mode) {
+            self.abort(n, AbortReason::OtherMode(other), events);
+            return Some(true);
+        }
+        None
+    }
+
+    fn abort(&mut self, lines: usize, reason: AbortReason, events: &mut Vec<Event>) {
+        self.flush_robot36(events);
+        events.push(Event::ImageAborted { lines, reason });
+        self.back_to_idle();
     }
 
     /// VISを読む。データが揃うまでは false を返して待つ
@@ -1008,6 +1204,17 @@ impl StreamDecoder {
                         _ => t_img + mode.sync_len() * fs,
                     };
                     self.state = State::Image { mode, n: 0, exp_end, per: mode.line_len() * fs, missed: 0 };
+                    // 受信中の監視は、画像の始まりから
+                    self.scan_pos = t_img as usize;
+                    self.run_start = None;
+                    self.dip_start = None;
+                    self.prev_run = None;
+                    self.new_header = None;
+                    self.pulse_scan = t_img as usize;
+                    self.pulse_low = None;
+                    self.pulses.clear();
+                    self.purity.clear();
+                    self.lost = 0;
                 }
             }
         }
@@ -1034,6 +1241,11 @@ impl StreamDecoder {
         let need = exp_end + tol + (mode.after_sync() + 0.002) * fs;
         if (self.tr.total as f64) < need {
             return false;
+        }
+        if self.rules.other_signal {
+            if let Some(progressed) = self.watch_other(mode, n, need as usize, events) {
+                return progressed;
+            }
         }
 
         // 測った同期位置を、予想(前の行 + 1行の長さ)と混ぜて滑らかにする。
@@ -1065,6 +1277,15 @@ impl StreamDecoder {
             }
         };
         push_cap(&mut self.sync_hist, found);
+        // 途絶の判定は found を使わない。受信機のノイズでも、相関の最大値はしきい値を超えることがあるため。
+        // 同期パルスのあるはずの区間が、実際に 1200Hz の単一トーンになっているかを調べる
+        let purity = self.tr.tone_purity(e - (mode.sync_len() - 0.0005) * fs, e - 0.0005 * fs, 1200.0 + self.fo_est);
+        self.purity.push_back(purity);
+        while self.purity.len() > 4 {
+            self.purity.pop_front();
+        }
+        let mean = self.purity.iter().sum::<f64>() / self.purity.len() as f64;
+        self.lost = if purity >= SYNC_PURITY && mean >= SYNC_PURITY { 0 } else { self.lost + 1 };
         self.per_now = per;
         if !found {
             self.missed_total += 1;
@@ -1077,10 +1298,9 @@ impl StreamDecoder {
             self.decode_line(mode, n, e, events);
         }
 
-        if missed >= if hold { MAX_MISSED_HOLD } else { MAX_MISSED } {
-            self.flush_robot36(events);
-            events.push(Event::ImageAborted { lines: n + 1 });
-            self.back_to_idle();
+        let lost = self.rules.sync_loss_s.is_some_and(|s| self.lost > 0 && self.lost as f64 * per >= s as f64 * fs);
+        if lost {
+            self.abort(n + 1, AbortReason::SyncLost, events);
         } else if n + 1 >= mode.syncs() {
             self.flush_robot36(events);
             events.push(Event::ImageDone);

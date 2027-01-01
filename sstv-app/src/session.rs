@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::{Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
-use sstv_core::{DspConfig, Event, MonState, Mode, StreamDecoder, SweepKind, SweepPart, SyncMonitor, VisStatus, SWEEP_COLS};
+use sstv_core::{AbortReason, DspConfig, Event, MonState, Mode, StreamDecoder, SweepKind, SweepPart, SyncMonitor, VisStatus, SWEEP_COLS};
 
+use crate::mainpic::{self, MainPic};
 use crate::savedlg::{self, Pending};
 use crate::settings::Settings;
 use crate::GraphPart;
@@ -159,12 +160,12 @@ fn render_graph(freqs: &[f32], color: [u8; 3], parts: &[SweepPart]) -> SharedPix
             px[y * GW + x] = c;
         }
     }
-    // 区間(同期・G・B・R・Y・R-Y・B-Y)の区切り: 各区間の境目に、薄く細い縦線を引く。名前は画面側が上部に書く
+    // 区間(Sync・G・B・R・Y・R-Y・B-Y)の区切り: 各区間の境目に、縦線(2px、1500Hzの横線と同じ濃さ)を引く。名前は画面側が上部に書く
     for p in parts {
         for x in [p.x0, p.x1] {
-            let xi = ((x * GW as f32).round() as usize).min(GW - 1);
+            let xi = ((x * GW as f32).round() as usize).min(GW - 2);
             for yy in 0..GH {
-                px[yy * GW + xi] = Rgb8Pixel { r: 58, g: 58, b: 78 };
+                px[yy * GW + xi..yy * GW + xi + 2].fill(Rgb8Pixel { r: 70, g: 70, b: 84 });
             }
         }
     }
@@ -221,6 +222,9 @@ impl Session {
         dec.set_sweep(Some(sweep_kind(cur_sweep)));
         let cur_dsp = ctl.dsp.lock().map(|d| *d).unwrap_or_default();
         dec.set_dsp(cur_dsp);
+        if let Ok(st) = ctl.settings.lock() {
+            dec.set_abort(st.abort_rules());
+        }
         let mut s = Self {
             dec,
             ctl,
@@ -249,6 +253,10 @@ impl Session {
         s
     }
 
+    pub fn is_receiving(&self) -> bool {
+        self.dec.is_receiving()
+    }
+
     /// モノラル音声を渡す(任意の長さでよい)
     pub fn feed(&mut self, samples: &[f32]) {
         if samples.is_empty() {
@@ -272,6 +280,11 @@ impl Session {
                 self.cur_dsp = *d;
                 self.dec.set_dsp(*d);
             }
+        }
+
+        // 中断の条件も、受信中に切り替えられる(設定の保存中は、次の回に反映する)
+        if let Ok(st) = self.ctl.settings.try_lock() {
+            self.dec.set_abort(st.abort_rules());
         }
 
         // 音声の記録(入力そのまま)用に、元の音声を取っておく。デコードとレベルメーターは、入力レベルを掛けた音声で行う
@@ -345,8 +358,13 @@ impl Session {
                     self.start_finish(false);
                     force = true;
                 }
-                Event::ImageAborted { lines } => {
-                    self.status = format!("受信中断: {} ({lines}同期) (ファイル名を入力してください)", self.mode_name);
+                Event::ImageAborted { lines, reason } => {
+                    let why = match reason {
+                        AbortReason::NewHeader => "新しいリーダーを受信".to_string(),
+                        AbortReason::OtherMode(m) => format!("{} の信号を受信", m.name()),
+                        AbortReason::SyncLost => "同期が途絶".to_string(),
+                    };
+                    self.status = format!("受信中断: {} {why} ({lines}同期) (ファイル名を入力してください)", self.mode_name);
                     self.start_finish(true);
                     force = true;
                 }
@@ -355,6 +373,15 @@ impl Session {
                     self.graph = Some((freqs, span_s, color, parts));
                     force = true;
                 }
+            }
+        }
+        // 受信中は、同期が途絶している秒数を状態欄に出す(中断までの経過が分かるように)
+        if self.dec.is_receiving() && self.lines > 0 {
+            let limit = self.ctl.settings.try_lock().ok().and_then(|s| s.abort_rules().sync_loss_s);
+            let lost = self.dec.sync_lost_s();
+            self.status = format!("受信中: {} ({}/{}行)", self.mode_name, self.lines, self.height);
+            if let (true, Some(limit)) = (lost >= 2.0, limit) {
+                self.status.push_str(&format!(" 同期途絶 {lost:.0}/{limit:.0}秒"));
             }
         }
         self.flush(force);
@@ -409,6 +436,7 @@ impl Session {
             h: self.height,
             mode_name: self.mode_name,
             partial,
+            manual: false,
             when: chrono::Local::now(),
             settings,
             wav: self.rec.take().map(|v| (v, self.fs as u32)),
@@ -432,7 +460,8 @@ impl Session {
 
         let buf = if self.dirty {
             self.dirty = false;
-            Some(view::display_buffer(&self.rgb, self.width, self.height, self.scale, None))
+            let pic = MainPic { rgb: self.rgb.clone(), w: self.width, h: self.height, mode_name: self.mode_name };
+            Some((view::display_buffer(&self.rgb, self.width, self.height, self.scale, None), pic))
         } else {
             None
         };
@@ -456,8 +485,9 @@ impl Session {
                 ui.set_mon_missed(m.missed.into());
                 ui.set_mon_foff(m.foff.into());
             }
-            if let Some(b) = buf {
+            if let Some((b, pic)) = buf {
                 ui.set_picture(Image::from_rgb8(b));
+                mainpic::set(pic);
             }
             if let Some((g, span_ms, parts)) = graph {
                 ui.set_graph(Image::from_rgb8(g));
@@ -523,15 +553,15 @@ mod tests {
     }
 
     #[test]
-    fn part_boundaries_are_drawn_as_thin_lines() {
+    fn part_boundaries_are_drawn_as_lines() {
         let f = vec![1900.0f32; 650];
-        let parts = vec![SweepPart { x0: 0.0, x1: 0.1, name: "同期" }, SweepPart { x0: 0.1, x1: 0.5, name: "G" }];
+        let parts = vec![SweepPart { x0: 0.0, x1: 0.1, name: "Sync" }, SweepPart { x0: 0.1, x1: 0.5, name: "G" }];
         let g = render_graph(&f, [90, 255, 120], &parts);
         let px = g.as_slice();
         // 0.1 → 65列め、0.5 → 325列め に、縦の薄い線(トレースのない高さで確かめる)
-        assert_eq!(px[(GH - 1) * GW + 65], Rgb8Pixel { r: 58, g: 58, b: 78 });
-        assert_eq!(px[(GH - 1) * GW + 325], Rgb8Pixel { r: 58, g: 58, b: 78 });
-        assert_ne!(px[(GH - 1) * GW + 100], Rgb8Pixel { r: 58, g: 58, b: 78 });
+        assert_eq!(px[(GH - 1) * GW + 65], Rgb8Pixel { r: 70, g: 70, b: 84 });
+        assert_eq!(px[(GH - 1) * GW + 325], Rgb8Pixel { r: 70, g: 70, b: 84 });
+        assert_ne!(px[(GH - 1) * GW + 100], Rgb8Pixel { r: 70, g: 70, b: 84 });
     }
 
     #[test]

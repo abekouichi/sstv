@@ -10,4 +10,4 @@ pub mod stream;
 pub use decoder::{decode_martin_m1, DecodeError, Image, HEIGHT, WIDTH};
 pub use encoder::{encode, encode_shifted, Encoded};
 pub use dsp::DspConfig;
-pub use stream::{Event, Mode, MonState, StreamDecoder, SweepKind, SweepPart, SyncMonitor, VisStatus, SWEEP_COLS};
+pub use stream::{AbortReason, AbortRules, Event, Mode, MonState, StreamDecoder, SweepKind, SweepPart, SyncMonitor, VisStatus, SWEEP_COLS};

@@ -11,7 +11,7 @@ use cpal::{SampleFormat, SizedSample};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 use sstv_core::{encode, Mode};
 
-use crate::ptt::{self, Civ, PttCfg, PttOn};
+use crate::ptt::{self, PttCfg, PttOn, Rig};
 use crate::view;
 use crate::MainWindow;
 
@@ -29,14 +29,18 @@ pub enum TxOutput {
 
 /// 送信中でも変えられる設定(出力レベル・モニター)
 pub struct TxLive {
+    /// モニターの出力デバイス名(空 = 標準)。送信を始めるときに読む
+    pub monitor_dev: std::sync::Mutex<String>,
     /// 出力レベル 0..1(f32 のビット列)
     gain: AtomicU32,
     pub monitor: AtomicBool,
+    /// モニターの音量 0..1(出力レベルとは独立)
+    monitor_gain: AtomicU32,
 }
 
 impl Default for TxLive {
     fn default() -> Self {
-        Self { gain: AtomicU32::new(1.0f32.to_bits()), monitor: AtomicBool::new(false) }
+        Self { monitor_dev: std::sync::Mutex::new(String::new()), gain: AtomicU32::new(1.0f32.to_bits()), monitor: AtomicBool::new(false), monitor_gain: AtomicU32::new(1.0f32.to_bits()) }
     }
 }
 
@@ -46,6 +50,12 @@ impl TxLive {
     }
     pub fn gain(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+    pub fn set_monitor_gain(&self, g: f32) {
+        self.monitor_gain.store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn monitor_gain(&self) -> f32 {
+        f32::from_bits(self.monitor_gain.load(Ordering::Relaxed))
     }
 }
 
@@ -131,6 +141,14 @@ fn current_rows(starts: &[usize], pos: usize, mode: Mode) -> Option<(usize, usiz
 
 type Ui = slint::Weak<MainWindow>;
 
+/// モニターの状態(下の「モニター出力」の行の上に、送信中の表示とは別に出る)。空の文字なら、ふだんの表示に戻る
+fn post_monitor(ui: &Ui, note: String, warn: bool) {
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        ui.set_tx_mon_note(note.into());
+        ui.set_tx_mon_warn(warn);
+    });
+}
+
 /// marker = 送信中のラインの位置(送信画像の上端から、表示画素で)。None なら三角形を隠す
 fn post(ui: &Ui, buf: Option<SharedPixelBuffer<Rgb8Pixel>>, status: String, progress: f32, marker: Option<f32>) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -151,6 +169,7 @@ fn marker_y(rows: (usize, usize), k: usize) -> f32 {
 
 pub fn run(job: TxJob, stop: Arc<AtomicBool>, ui: Ui) {
     let res = run_inner(&job, &stop, &ui);
+    post_monitor(&ui, String::new(), false); // 送信が終わったら、モニターの表示はふだんに戻す
     if stop.load(Ordering::Relaxed) {
         return; // ユーザーが停止した。表示は停止ハンドラが更新済み
     }
@@ -294,15 +313,26 @@ fn run_inner(job: &TxJob, stop: &Arc<AtomicBool>, ui: &Ui) -> Result<String, Str
             }
             .map_err(|e| format!("出力ストリームを開けません: {e}"))?;
             stream.play().map_err(|e| e.to_string())?;
-            // モニター: パソコンの標準の出力デバイス(スピーカー・ヘッドホン)でも、同じ音を鳴らす。
-            // 送信先と同じデバイスなら、音が二重になるので作らない。オン/オフは送信中でも切り替えられる
-            let _monitor = open_monitor(&dev, &data, rate, &pos, &armed, &live);
+            // モニター: 送信と同じ音を、選んだ出力デバイス(スピーカー・ヘッドホン。空なら標準)でも鳴らす。
+            // 送信先と同じデバイスにすると、無線機へ音が二重に入るので鳴らさない。オン/オフは送信中でも切り替えられる
+            let want = live.monitor_dev.lock().map(|s| s.clone()).unwrap_or_default();
+            // モニターの状態は、「送信中: 行 / 秒」の表示とは別に、モニター出力の上に常に出す
+            let _monitor = match open_monitor(&dev, &want, &data, rate, &pos, &armed, &live) {
+                Ok((s, name)) => {
+                    post_monitor(ui, format!("{name} で出力中"), false);
+                    Some(s)
+                }
+                Err(e) => {
+                    post_monitor(ui, e, true);
+                    None
+                }
+            };
 
-            // CI-V で PTT ON。以降は正常終了・停止・エラーのどれでも、ptt が Drop されて受信に戻る
+            // USB制御で PTT ON。以降は正常終了・停止・エラーのどれでも、ptt が Drop されて受信に戻る
             let ptt = match &job.ptt {
                 Some(cfg) => {
                     post(ui, None, format!("PTT ON ({} / {} bps)...", cfg.port, cfg.baud), 0.0, None);
-                    let guard = PttOn::new(Civ::open(&cfg.port, cfg.baud, cfg.addr)?)?;
+                    let guard = PttOn::new(Rig::open(cfg)?)?;
                     let t0 = Instant::now();
                     while t0.elapsed() < ptt::LEAD {
                         if stop.load(Ordering::Relaxed) {
@@ -342,17 +372,26 @@ fn run_inner(job: &TxJob, stop: &Arc<AtomicBool>, ui: &Ui) -> Result<String, Str
 /// 位置は、送信側の再生位置(pos)に、サンプルレートの比を掛けて合わせる
 fn open_monitor(
     main_dev: &cpal::Device,
+    want: &str,
     data: &Arc<Vec<f32>>,
     rate: u32,
     pos: &Arc<AtomicUsize>,
     armed: &Arc<AtomicBool>,
     live: &Arc<TxLive>,
-) -> Option<cpal::Stream> {
-    let dev = cpal::default_host().default_output_device()?;
+) -> Result<(cpal::Stream, String), String> {
+    let host = cpal::default_host();
+    let dev = if want.is_empty() {
+        host.default_output_device().ok_or("標準の出力デバイスがありません")?
+    } else {
+        host.output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.name().ok().as_deref() == Some(want))
+            .ok_or_else(|| format!("デバイスが見つかりません({want})"))?
+    };
     if dev.name().ok() == main_dev.name().ok() {
-        return None;
+        return Err("送信先と同じデバイスです。設定でスピーカーなど別のデバイスを選んでください".into());
     }
-    let supported = dev.default_output_config().ok()?;
+    let supported = dev.default_output_config().map_err(|e| e.to_string())?;
     let mrate = supported.sample_rate().0;
     let fmt = supported.sample_format();
     let cfg: cpal::StreamConfig = supported.into();
@@ -364,11 +403,11 @@ fn open_monitor(
         SampleFormat::I16 => build_output::<i16>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
         SampleFormat::U16 => build_output::<u16>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
         SampleFormat::I32 => build_output::<i32>(&dev, &cfg, ch, mdata, Arc::new(AtomicUsize::new(0)), armed.clone(), live.clone(), mon),
-        _ => return None,
+        other => return Err(format!("未対応のサンプル形式: {other:?}")),
     }
-    .ok()?;
-    s.play().ok()?;
-    Some(s)
+    .map_err(|e| format!("開けません: {e}"))?;
+    s.play().map_err(|e| e.to_string())?;
+    Ok((s, dev.name().unwrap_or_default()))
 }
 
 /// モニター側が、送信側の再生位置に合わせるための情報
@@ -399,7 +438,7 @@ where
                 out.iter_mut().for_each(|o| *o = T::from_sample(0.0));
                 return;
             }
-            let gain = live.gain();
+            let gain = if monitor.is_some() { live.monitor_gain() } else { live.gain() };
             // 送信側(monitor = None)は自分で位置を進める。モニター側は、送信側の位置から決める
             let mut p = match &monitor {
                 Some(m) => (m.main_pos.load(Ordering::Relaxed) as u64 * m.my_rate as u64 / m.main_rate.max(1) as u64) as usize,
@@ -455,7 +494,12 @@ mod tests {
         assert_eq!(l.gain(), 0.4);
         l.set_gain(3.0);
         assert_eq!(l.gain(), 1.0);
+        // モニターの音量は、出力レベルと独立
+        l.set_gain(0.2);
+        l.set_monitor_gain(0.7);
+        assert_eq!((l.gain(), l.monitor_gain()), (0.2, 0.7));
         assert!(!l.monitor.load(Ordering::Relaxed));
+        assert!(l.monitor_dev.lock().unwrap().is_empty()); // 空 = 標準の出力デバイス
     }
 
     #[test]

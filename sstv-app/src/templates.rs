@@ -32,15 +32,20 @@ thread_local! {
     static PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
+/// いまの一覧のファイル名(並べ替えの保存用)
+pub fn current_names() -> Vec<String> {
+    PATHS.with(|p| crate::order::names(&p.borrow()))
+}
+
 /// i 番目のテンプレート画像のパス(UIスレッドから)
 pub fn path_of(i: usize) -> Option<PathBuf> {
     PATHS.with(|p| p.borrow().get(i).cloned())
 }
 
 /// フォルダを読んで、一覧を入れ替える。大きな画像が多くても画面が止まらないよう、別スレッドで読む
-pub fn load_async(dir: PathBuf, ui: slint::Weak<MainWindow>) {
+pub fn load_async(dir: PathBuf, order: Vec<String>, ui: slint::Weak<MainWindow>) {
     std::thread::spawn(move || {
-        let items: Vec<(PathBuf, SharedPixelBuffer<Rgb8Pixel>)> = list_images(&dir)
+        let items: Vec<(PathBuf, SharedPixelBuffer<Rgb8Pixel>)> = crate::order::apply_order(list_images(&dir), &order)
             .into_iter()
             .filter_map(|p| {
                 let img = image::open(&p).ok()?.to_rgb8();

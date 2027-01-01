@@ -1,6 +1,6 @@
 //! ノイズの中でも受信できること(回帰テスト)。雑音は白色雑音を 300〜2700Hz の帯域フィルタに通したもの。
 //! SNR = 信号電力 / フィルタ後の雑音電力。測定は examples/noise_bench.rs を使う。
-use sstv_core::{encode, DspConfig, Event, Mode, StreamDecoder};
+use sstv_core::{AbortReason, AbortRules, encode, DspConfig, Event, Mode, StreamDecoder};
 use std::f64::consts::TAU;
 
 struct Rng(u64);
@@ -298,9 +298,14 @@ fn keeps_receiving_to_last_line_after_dropout() {
         let tail = 150 * w3..250 * w3;
         assert!(mae(&out[tail.clone()], &img[tail]) < 20.0, "無音のあとも、元の位置に画像が出る");
     }
-    let off = feed(&x, DspConfig::off());
+    // 打ち切りは、中断の条件(同期の連続途絶の秒数)で決まる
+    let mut dec = StreamDecoder::new(48000.0);
+    dec.set_dsp(DspConfig::off());
+    dec.set_abort(AbortRules { other_signal: true, sync_loss_s: Some(1.0) });
+    let mut ev = Vec::new();
+    dec.push(&x, &mut ev);
     assert!(done_on && lines_on >= 255, "{done_on} {lines_on}");
-    assert!(!off.0, "オフ(従来)は打ち切られる");
+    assert!(ev.iter().any(|e| matches!(e, Event::ImageAborted { reason: AbortReason::SyncLost, .. })), "1秒の途絶で打ち切られる");
 }
 
 #[test]

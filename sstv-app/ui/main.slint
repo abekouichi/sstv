@@ -7,20 +7,212 @@ export struct GraphPart {
     name: string,
 }
 
+export struct TextTpl {
+    label: string,
+    preview: image,
+}
+
 export struct HistItem {
     image: image,
-    caption: string,
+    when: string,
+    name: string,
 }
 
 // 画像に植え込む文字1か所ぶん(位置の名前、文字、過去10回の履歴、フォント、大きさ)
+// 暗い背景(テキスト欄)の上でも見えるチェック。標準のチェックは、文字が暗い色で、暗い背景に溶ける
+component DarkCheck inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+    height: 22px;
+    Rectangle {
+        x: 0px;
+        y: 4px;
+        width: 14px;
+        height: 14px;
+        border-width: 1.5px;
+        border-color: root.enabled ? #e0e0e8 : #707078;
+        border-radius: 2px;
+        background: root.checked ? #4a90d9 : #2c2c38;
+        Text {
+            text: root.checked ? "✓" : "";
+            color: #ffffff;
+            font-size: 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        x: 20px;
+        width: parent.width - 20px;
+        text: root.text;
+        font-size: 13.2px;
+        color: root.enabled ? #e8e8f0 : #8a8a92;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+// フォントの選択。選択中の名前も、一覧の各名前も、そのフォントの字体で表示する
+component FontCombo inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    in property <bool> enabled: true;
+    callback selected();
+    height: 30px;
+    background: root.enabled ? #f0f0f0 : #c8c8c8;
+    border-width: 1px;
+    border-color: #909090;
+    border-radius: 4px;
+    Text {
+        x: 8px;
+        width: parent.width - 28px;
+        height: parent.height;
+        text: root.model[root.current-index];
+        font-family: root.model[root.current-index];
+        font-size: 15px;
+        color: #202020;
+        vertical-alignment: center;
+        overflow: TextOverflow.elide;
+    }
+    Text {
+        x: parent.width - 20px;
+        width: 14px;
+        height: parent.height;
+        text: "▼";
+        font-size: 9px;
+        color: #505050;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { pop.show(); }
+    }
+    // 一覧は、上へ開く(下の段のテキスト欄でも、画面の外へ出ないように)
+    pop := PopupWindow {
+        x: 0px;
+        y: -330px;
+        width: max(root.width, 300px);
+        height: 324px;
+        Rectangle {
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #808080;
+            ScrollView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                VerticalLayout {
+                    for f[i] in root.model: Rectangle {
+                        height: 30px;
+                        background: ta.has-hover ? #dbe8ff : (i == root.current-index ? #eef3ff : transparent);
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: f;
+                            font-family: f;
+                            font-size: 16px;
+                            color: #202020;
+                            vertical-alignment: center;
+                            overflow: TextOverflow.elide;
+                        }
+                        ta := TouchArea {
+                            clicked => {
+                                root.current-index = i;
+                                root.selected();
+                                pop.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 幅の狭い数値の欄(−・+ のボタンつき。押し続けると連続で変わる)。標準の SpinBox は、幅が足りないと矢印が枠から出るため
+component SizeSpin inherits Rectangle {
+    in-out property <int> value: 50;
+    in property <int> minimum: 6;
+    in property <int> maximum: 200;
+    in property <bool> enabled: true;
+    callback edited();
+    width: 78px;
+    height: 30px;
+    background: root.enabled ? #f0f0f0 : #c8c8c8;
+    border-width: 1px;
+    border-color: #909090;
+    border-radius: 4px;
+    function bump(d: int) {
+        root.value = Math.clamp(root.value + d, root.minimum, root.maximum);
+        root.edited();
+    }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: 22px;
+        height: parent.height - 2px;
+        background: minus.has-hover && root.enabled ? #cfe4ff : transparent;
+        Text { text: "−"; font-size: 16px; color: #202020; horizontal-alignment: center; vertical-alignment: center; }
+        minus := TouchArea {
+            enabled: root.enabled;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { root.bump(-1); }
+            }
+        }
+        Timer { interval: 90ms; running: minus.pressed && root.enabled; triggered => { root.bump(-1); } }
+    }
+    Text {
+        x: 23px;
+        width: parent.width - 46px;
+        height: parent.height;
+        text: root.value;
+        font-size: 14px;
+        color: root.enabled ? #202020 : #707070;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - 23px;
+        y: 1px;
+        width: 22px;
+        height: parent.height - 2px;
+        background: plus.has-hover && root.enabled ? #cfe4ff : transparent;
+        Text { text: "+"; font-size: 16px; color: #202020; horizontal-alignment: center; vertical-alignment: center; }
+        plus := TouchArea {
+            enabled: root.enabled;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { root.bump(1); }
+            }
+        }
+        Timer { interval: 90ms; running: plus.pressed && root.enabled; triggered => { root.bump(1); } }
+    }
+}
+
 component TextBlock inherits Rectangle {
     in property <string> title;
     in property <[string]> fonts;
     in property <[string]> history;
+    in property <[string]> colors;
+    in-out property <int> color-index: 0;
+    in-out property <bool> bold: false;
+    in-out property <bool> italic: false;
     in property <bool> locked: false;
     in-out property <string> text;
     in-out property <int> font-index;
-    in-out property <int> size: 24;
+    in-out property <int> size: 50;
     callback edited-any();
 
     width: 320px;
@@ -31,7 +223,7 @@ component TextBlock inherits Rectangle {
     // 履歴(過去10回)のドロップダウン
     popup := PopupWindow {
         x: 6px;
-        y: 52px;
+        y: 60px;
         width: root.width - 12px;
         height: max(1, min(root.history.length, 10)) * 30px + 8px;
         Rectangle {
@@ -59,9 +251,28 @@ component TextBlock inherits Rectangle {
     VerticalLayout {
         padding: 5px;
         spacing: 3px;
-        Text { text: root.title; font-size: 13.2px; color: #c0c0d0; }
         HorizontalLayout {
-            spacing: 2px;
+            height: 22px;
+            spacing: 6px;
+            Text { text: root.title; font-size: 13.2px; color: #c0c0d0; vertical-alignment: center; horizontal-stretch: 1; }
+            DarkCheck {
+                text: "強調";
+                checked <=> root.bold;
+                enabled: !root.locked;
+                width: 62px;
+                toggled => { root.edited-any(); }
+            }
+            DarkCheck {
+                text: "斜体";
+                checked <=> root.italic;
+                enabled: !root.locked;
+                width: 62px;
+                toggled => { root.edited-any(); }
+            }
+        }
+        // 文字の行: [文字][履歴 ▼][色]
+        HorizontalLayout {
+            spacing: 3px;
             LineEdit {
                 text <=> root.text;
                 placeholder-text: "文字";
@@ -70,36 +281,33 @@ component TextBlock inherits Rectangle {
                 edited(t) => { root.edited-any(); }
             }
             Button {
-                text: "クリア";
-                width: 72px;
-                enabled: !root.locked && root.text != "";
-                clicked => {
-                    root.text = "";
-                    root.edited-any();
-                }
-            }
-            Button {
                 text: "▼";
-                width: 38px;
+                width: 34px;
                 enabled: !root.locked && root.history.length > 0;
                 clicked => { popup.show(); }
             }
+            ComboBox {
+                model: root.colors;
+                current-index <=> root.color-index;
+                enabled: !root.locked;
+                width: 72px;
+                selected(v) => { root.edited-any(); }
+            }
         }
+        // フォントの行: [フォント(広く)][大きさ(狭く)]
         HorizontalLayout {
             spacing: 4px;
-            ComboBox {
+            FontCombo {
                 model: root.fonts;
                 current-index <=> root.font-index;
                 enabled: !root.locked;
-                selected(v) => { root.edited-any(); }
+                horizontal-stretch: 1;
+                selected => { root.edited-any(); }
             }
-            SpinBox {
+            SizeSpin {
                 value <=> root.size;
-                minimum: 6;
-                maximum: 200;
-                width: 120px;
                 enabled: !root.locked;
-                edited(v) => { root.edited-any(); }
+                edited => { root.edited-any(); }
             }
         }
     }
@@ -247,6 +455,18 @@ export component MainWindow inherits Window {
     in-out property <float> tx-level: 1.0;
     in-out property <bool> tx-monitor: false;
     callback tx-live-changed(bool);
+    in-out property <float> tx-mon-level: 1.0;
+    // 入力元・モード・デバイスなどを選んだ(保存する)
+    callback prefs-changed(int);
+    // メイン画面の右クリック
+    callback picture-save();
+    callback picture-denoise();
+    callback tx-picture-save();
+    in property <[string]> ptt-radios;
+    // 保存してあるCOMポート名(「更新」で選び直すときに使う)
+    in-out property <string> tx-com-wanted;
+    in property <[string]> tx-mon-devs;
+    in-out property <int> tx-mon-index: 0;
     in property <[string]> devices;
     in property <[string]> out-devices;
     in property <[string]> com-ports;
@@ -291,10 +511,37 @@ export component MainWindow inherits Window {
     in-out property <int> tx-font-1;
     in-out property <int> tx-font-2;
     in-out property <int> tx-font-3;
-    in-out property <int> tx-size-0: 24;
-    in-out property <int> tx-size-1: 24;
-    in-out property <int> tx-size-2: 24;
-    in-out property <int> tx-size-3: 24;
+    in-out property <int> tx-size-0: 50;
+    in-out property <int> tx-color-0: 0;
+    in-out property <bool> tx-bold-0: false;
+    in-out property <bool> tx-italic-0: false;
+    in-out property <int> tx-color-1: 0;
+    in-out property <bool> tx-bold-1: false;
+    in-out property <bool> tx-italic-1: false;
+    in-out property <int> tx-color-2: 0;
+    in-out property <bool> tx-bold-2: false;
+    in-out property <bool> tx-italic-2: false;
+    in-out property <int> tx-color-3: 0;
+    in-out property <bool> tx-bold-3: false;
+    in-out property <bool> tx-italic-3: false;
+    in property <[string]> tx-colors;
+    in-out property <int> tx-tpl-mode: 0;
+    in property <[TextTpl]> text-templates;
+    callback tx-tpl-mode-set(int);
+    callback tx-textset-pick(int);
+    callback tx-textset-save();
+    callback tx-textset-delete(int);
+    callback tx-tpl-move(int, int);
+    // 一覧のカードのドラッグ(表示順の変更)
+    in-out property <bool> tx-drag-active: false;
+    in-out property <int> tx-drag-from: 0;
+    in-out property <int> tx-drag-to: 0;
+    // モニターの状態(送信中の表示とは別)
+    in property <string> tx-mon-note: "";
+    in property <bool> tx-mon-warn: false;
+    in-out property <int> tx-size-1: 50;
+    in-out property <int> tx-size-2: 50;
+    in-out property <int> tx-size-3: 50;
 
     callback mode-changed(int);
     callback sweep-changed(bool);
@@ -343,6 +590,11 @@ export component MainWindow inherits Window {
     callback save-discard();
     in property <bool> save-audio: true;
     callback set-save-audio(bool);
+    // 受信を中断する条件
+    in-out property <bool> abort-other: true;
+    in-out property <bool> abort-sync: true;
+    in-out property <int> abort-sync-secs: 10;
+    callback abort-changed();
     callback hist-rename-commit();
     callback hist-delete(int, bool);
     // 受信完了後のファイル名入力窓。空の名前 = 自動の名前(NOCALL_モード名)で保存
@@ -388,7 +640,7 @@ export component MainWindow inherits Window {
     property <length> sb: 14px;
     property <length> mb: 32px;        // 自前のメニューバーの高さ
     property <length> cw: 1888px;      // 内容の幅
-    property <length> min-ch: 1080px;  // 内容の最小の高さ(グラフ下部のノイズ対策パネルまで)
+    property <length> min-ch: 1100px;  // 内容の最小の高さ(グラフ下部のノイズ対策パネルまで)
     property <bool> need-v0: root.min-ch > root.height - root.mb;
     property <bool> need-h0: root.cw > root.width;
     property <bool> need-v: root.need-v0 || (root.need-h0 && root.min-ch > root.height - root.mb - root.sb);
@@ -468,6 +720,7 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["WAVファイル", "ライン入力(無線機など)", "PC再生音(ループバック)", "URLストリーム"];
                     current-index <=> root.source-index;
+                    selected => { root.prefs-changed(0); }
                     enabled: !root.running;
                     width: 260px;
                 }
@@ -475,6 +728,7 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["Auto", "Martin 1", "Martin 2", "Scottie 1", "Scottie 2", "Scottie DX", "Robot 36", "Robot 72", "PD 120", "PD 180"];
                     current-index <=> root.mode-index;
+                    selected => { root.prefs-changed(0); }
                     width: 150px;
                 }
                 Button {
@@ -523,6 +777,7 @@ export component MainWindow inherits Window {
                     ComboBox {
                         model: root.devices;
                         current-index <=> root.device-index;
+                        selected => { root.prefs-changed(1); }
                         enabled: !root.running;
                         horizontal-stretch: 1;
                     }
@@ -533,6 +788,7 @@ export component MainWindow inherits Window {
                     ComboBox {
                         model: root.out-devices;
                         current-index <=> root.out-index;
+                        selected => { root.prefs-changed(2); }
                         enabled: !root.running;
                         horizontal-stretch: 1;
                     }
@@ -547,9 +803,34 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                 }
-                // 動作中の入力の情報(例: 48000 Hz / 2ch / PC再生音)。デバイスの選択の右
+                // 入力レベル(スライダー。0 dB が中央、±20 dB)と、その右に入力レベルメーター。デバイスの選択の右
                 Text {
-                    width: 250px;
+                    width: 82px;
+                    text: "入力 " + (Math.round((root.rx-level - 0.5) * 40) >= 0 ? "+" : "") + Math.round((root.rx-level - 0.5) * 40) + "dB";
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+                Slider {
+                    width: 100px;
+                    minimum: 0;
+                    maximum: 1;
+                    value <=> root.rx-level;
+                    changed(v) => { root.rx-level-changed(false); }
+                    released(v) => { root.rx-level-changed(true); }
+                }
+                Rectangle {
+                    width: 84px;
+                    ProgressIndicator {
+                        x: 0px;
+                        y: 15px;
+                        width: parent.width;
+                        height: 6px;
+                        progress: root.level;
+                    }
+                }
+                // 動作中の入力の情報(例: 48000 Hz / 2ch / PC再生音)
+                Text {
+                    width: 150px;
                     text: root.info;
                     font-size: 13.2px;
                     color: #707070;
@@ -561,12 +842,12 @@ export component MainWindow inherits Window {
 
             // ---- 受信済みの画像(200x160)。新しいものが上。右クリックで「ファイル名を変更」「削除」
             //      スクロールバー(右の22px)と画像が重ならないよう、表示領域を画像より広くしている
-            Text { x: 40px; y: 88px; width: 192px; text: "受信が完了した画像が、ここに新しい順で並びます"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.thumbs.length == 0; }
+            Text { x: 40px; y: 98px; width: 192px; text: "受信が完了した画像が、ここに新しい順で並びます"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.thumbs.length == 0; }
             ScrollView {
                 x: 34px;
-                y: 82px;
+                y: 92px;
                 width: 226px;
-                height: root.full-h - 82px - 8px;
+                height: root.full-h - 92px - 8px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 VerticalLayout {
                     width: 202px;
@@ -574,7 +855,7 @@ export component MainWindow inherits Window {
                     alignment: LayoutAlignment.start;
                     for t[i] in root.thumbs: Rectangle {
                         width: 202px;
-                        height: 200px;
+                        height: 193px;
                         // 黒の細い線で囲む
                         Rectangle {
                             x: 0px;
@@ -602,16 +883,27 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        // 日時 モード コールサイン
+                        // 1行目: 日時、2行目: ファイル名。行の間を詰めるため、2つに分けて置く
                         Text {
                             x: 0px;
-                            y: 165px;
+                            y: 161px;
                             width: 202px;
-                            height: 34px;
-                            text: t.caption;
-                            font-size: 12px;
+                            height: 15px;
+                            text: t.when;
+                            font-size: 14.4px;
                             color: #303030;
-                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            x: 0px;
+                            y: 174px;
+                            width: 202px;
+                            height: 18px;
+                            text: t.name;
+                            font-size: 14.4px;
+                            color: #303030;
+                            vertical-alignment: center;
+                            overflow: TextOverflow.elide;
                         }
                     }
                 }
@@ -620,16 +912,22 @@ export component MainWindow inherits Window {
             // ---- メイン表示(650x520)。送信画像と同じ位置・大きさ。画像は中央配置、PD以外は2倍、PDは等倍
             PictureView {
                 x: 260px;
-                y: 82px;
+                y: 92px;
                 width: 650px;
                 height: 520px;
                 source: root.picture;
+                ContextMenuArea {
+                    Menu {
+                        MenuItem { title: "保存"; activated => { root.picture-save(); } }
+                        MenuItem { title: "ノイズ低減"; activated => { root.picture-denoise(); } }
+                    }
+                }
             }
 
             // ---- 周波数グラフ(650x120)。縦軸 1000〜2500Hz(12.5Hz/px)
             Rectangle {
                 x: 260px;
-                y: 604px;
+                y: 624px;
                 width: 650px;
                 height: 120px;
                 background: #101016;
@@ -640,7 +938,7 @@ export component MainWindow inherits Window {
                     width: 650px;
                     height: 120px;
                 }
-                // 区間の名前(同期・G・B・R・Y・R-Y・B-Y)。各区間の中央、グラフの上部に書く
+                // 区間の名前(Sync・G・B・R・Y・R-Y・B-Y)。各区間の中央、グラフの上部に書く
                 for part in root.graph-parts: Text {
                     x: max(2px, part.x * 1px + (part.w * 1px - self.preferred-width) / 2);
                     y: 0px;
@@ -651,58 +949,30 @@ export component MainWindow inherits Window {
                 Text { x: 3px; y: 17px;  text: "2300 Hz(白)"; font-size: 11px; color: #909090; }
                 Text { x: 3px; y: 41px;  text: "1900 Hz"; font-size: 11px; color: #909090; }
                 Text { x: 3px; y: 73px;  text: "1500 Hz(黒)"; font-size: 11px; color: #909090; }
-                Text { x: 3px; y: 90px;  text: "1200 Hz(同期)"; font-size: 11px; color: #c08080; }
+                Text { x: 3px; y: 90px;  text: "1200 Hz(Sync)"; font-size: 11px; color: #c08080; }
                 Text { x: 3px; y: 105px; text: "1000 Hz"; font-size: 11px; color: #909090; }
             }
-            Text { x: 262px; y: 726px; text: "0 ms(同期でトリガ)"; font-size: 12px; color: #909090; }
-            Text { x: 535px; y: 726px; text: root.span-mid; font-size: 12px; color: #909090; width: 100px; horizontal-alignment: center; }
-            Text { x: 790px; y: 726px; text: root.span-end; font-size: 12px; color: #909090; width: 118px; horizontal-alignment: right; }
+            Text { x: 262px; y: 746px; text: "0 ms(Syncでトリガ)"; font-size: 12px; color: #909090; }
+            Text { x: 535px; y: 746px; text: root.span-mid; font-size: 12px; color: #909090; width: 100px; horizontal-alignment: center; }
+            Text { x: 790px; y: 746px; text: root.span-end; font-size: 12px; color: #909090; width: 118px; horizontal-alignment: right; }
 
             // ---- グラフの下: 掃引の切り替え、入力レベル、状態
             Switch {
                 x: 260px;
-                y: 742px;
-                width: 236px;
+                y: 762px;
+                width: 300px;
                 height: 30px;
                 text: root.sweep-color ? "掃引: 色ごと" : "掃引: 1ライン(3色分)";
                 checked <=> root.sweep-color;
             }
-            // 入力レベル: スライダー(0 dB が中央、±20 dB)と、その右に入力レベルメーター
-            Text {
-                x: 500px;
-                y: 742px;
-                width: 108px;
-                height: 30px;
-                text: "入力 " + (Math.round((root.rx-level - 0.5) * 40) >= 0 ? "+" : "") + Math.round((root.rx-level - 0.5) * 40) + " dB";
-                font-size: 13px;
-                vertical-alignment: center;
-            }
-            Slider {
-                x: 610px;
-                y: 748px;
-                width: 150px;
-                height: 18px;
-                minimum: 0;
-                maximum: 1;
-                value <=> root.rx-level;
-                changed(v) => { root.rx-level-changed(false); }
-                released(v) => { root.rx-level-changed(true); }
-            }
-            ProgressIndicator {
-                x: 772px;
-                y: 754px;
-                width: 128px;
-                height: 6px;
-                progress: root.level;
-            }
             // 状態表示: 送信側の状態表示と同じ高さ・同じ文字の大きさ
-            Text { x: 260px; y: 774px; width: 650px; height: 40px; text: root.status; wrap: word-wrap; }
+            Text { x: 260px; y: 794px; width: 650px; height: 40px; text: root.status; wrap: word-wrap; }
 
             // ---- ノイズ対策パネル(グラフの下): スイッチ = オン/オフ、スライダー = 効かせ具合。受信中も変えられる
-            Text { x: 260px; y: 816px; width: 650px; height: 18px; text: "ノイズ対策(スイッチ = オン/オフ、スライダー = 効かせ具合)"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            Text { x: 260px; y: 836px; width: 650px; height: 18px; text: "ノイズ対策(スイッチ = オン/オフ、スライダー = 効かせ具合)"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
             DspRow {
                 x: 260px;
-                y: 836px;
+                y: 856px;
                 title: "DC除去";
                 value-text: "カットオフ " + Math.round(20 + 280 * root.dsp-dc-amt) + " Hz";
                 on <=> root.dsp-dc-on;
@@ -712,7 +982,7 @@ export component MainWindow inherits Window {
             }
             DspRow {
                 x: 260px;
-                y: 862px;
+                y: 882px;
                 title: "LMS(ビート音除去)";
                 value-text: "追従 " + Math.round(root.dsp-lms-amt * 100) + " %";
                 on <=> root.dsp-lms-on;
@@ -722,7 +992,7 @@ export component MainWindow inherits Window {
             }
             DspRow {
                 x: 260px;
-                y: 888px;
+                y: 908px;
                 title: "VISソフト判定";
                 value-text: "訂正 " + Math.round(root.dsp-vis-amt * 100) + " %";
                 on <=> root.dsp-vis-on;
@@ -732,7 +1002,7 @@ export component MainWindow inherits Window {
             }
             DspRow {
                 x: 260px;
-                y: 914px;
+                y: 934px;
                 title: "信頼度PLL・予測で継続";
                 value-text: "慎重さ " + Math.round(root.dsp-pll-amt * 100) + " %";
                 on <=> root.dsp-pll-on;
@@ -742,7 +1012,7 @@ export component MainWindow inherits Window {
             }
             DspRow {
                 x: 260px;
-                y: 940px;
+                y: 960px;
                 title: "周波数ずれ補正";
                 value-text: "ずれ " + root.mon-foff + " 補正 " + Math.round(root.dsp-fo-amt * 100) + "%";
                 on <=> root.dsp-fo-on;
@@ -752,7 +1022,7 @@ export component MainWindow inherits Window {
             }
             DspRow {
                 x: 260px;
-                y: 966px;
+                y: 986px;
                 title: "画素積算・平滑化";
                 value-text: "強さ " + Math.round(root.dsp-avg-amt * 100) + " %";
                 on <=> root.dsp-avg-on;
@@ -762,22 +1032,22 @@ export component MainWindow inherits Window {
             }
 
             // ---- 同期モニター(受信中の同期の状態を数値で表示)
-            Text { x: 260px; y: 994px; width: 650px; height: 16px; text: "同期モニター"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-            MonCell { x: 260px; y: 1012px; label: "VIS判定"; value: root.mon-vis; }
+            Text { x: 260px; y: 1014px; width: 650px; height: 16px; text: "同期モニター"; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            MonCell { x: 260px; y: 1032px; label: "VIS判定"; value: root.mon-vis; }
             MonCell {
                 x: 478px;
-                y: 1012px;
+                y: 1032px;
                 label: "同期ロック";
                 value: root.mon-state;
                 value-color: root.mon-state-code == 2 ? #3cb043 : (root.mon-state-code == 3 ? #e08a00 : (root.mon-state-code == 1 ? #4a90d9 : #808080));
             }
-            MonCell { x: 696px; y: 1012px; label: "欠落同期数"; value: root.mon-missed; }
-            MonCell { x: 260px; y: 1034px; label: "1200Hz信頼度"; value: root.mon-conf; }
-            MonCell { x: 478px; y: 1034px; label: "同期検出率"; value: root.mon-rate; }
-            MonCell { x: 696px; y: 1034px; label: "音声S/N推定"; value: root.mon-snr; }
-            MonCell { x: 260px; y: 1056px; label: "推定ライン周期"; value: root.mon-period; }
-            MonCell { x: 478px; y: 1056px; label: "標準との差"; value: root.mon-diff; }
-            MonCell { x: 696px; y: 1056px; label: "同期ジッター"; value: root.mon-jitter; }
+            MonCell { x: 696px; y: 1032px; label: "欠落同期数"; value: root.mon-missed; }
+            MonCell { x: 260px; y: 1054px; label: "1200Hz信頼度"; value: root.mon-conf; }
+            MonCell { x: 478px; y: 1054px; label: "同期検出率"; value: root.mon-rate; }
+            MonCell { x: 696px; y: 1054px; label: "音声S/N推定"; value: root.mon-snr; }
+            MonCell { x: 260px; y: 1076px; label: "推定ライン周期"; value: root.mon-period; }
+            MonCell { x: 478px; y: 1076px; label: "標準との差"; value: root.mon-diff; }
+            MonCell { x: 696px; y: 1076px; label: "同期ジッター"; value: root.mon-jitter; }
 
             // =====================================================  送信(右半分)
             // ---- 操作(画像の上): 入力、モード、出力、開始/停止、進捗バー
@@ -791,6 +1061,7 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["画像ファイル", "WAVファイル"];
                     current-index <=> root.tx-in-index;
+                    selected => { root.prefs-changed(0); }
                     enabled: !root.tx-running;
                     width: 150px;
                 }
@@ -810,6 +1081,7 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["Martin 1", "Martin 2", "Scottie 1", "Scottie 2", "Scottie DX", "Robot 36", "Robot 72", "PD 120", "PD 180"];
                     current-index <=> root.tx-mode-index;
+                    selected => { root.prefs-changed(0); }
                     enabled: root.tx-in-index == 0 && !root.tx-running;
                     width: 150px;
                 }
@@ -829,25 +1101,27 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 x: 982px;
                 y: 42px;
-                width: 860px;
+                width: 650px;   // 出力先・出力デバイスの右端を、送信画像(x 982〜1632)の右端に合わせる
                 height: 36px;
                 spacing: 8px;
                 Text { text: "出力"; vertical-alignment: center; }
                 ComboBox {
                     model: ["LINEアウト", "WAVファイル"];
                     current-index <=> root.tx-out-index;
+                    selected => { root.prefs-changed(0); }
                     enabled: !root.tx-running;
                     width: 150px;
                 }
                 if root.tx-out-index == 0: ComboBox {
                     model: root.out-devices;
                     current-index <=> root.tx-dev-index;
+                    selected => { root.prefs-changed(3); }
                     enabled: !root.tx-running;
-                    width: 340px;
+                    horizontal-stretch: 1;
                 }
                 if root.tx-out-index == 1: HorizontalLayout {
                     spacing: 8px;
-                    width: 340px;
+                    horizontal-stretch: 1;
                     LineEdit {
                         text <=> root.tx-out-path;
                         placeholder-text: "保存先のWAVファイル";
@@ -861,44 +1135,39 @@ export component MainWindow inherits Window {
                         clicked => { root.tx-browse-out(); }
                     }
                 }
-                Text { text: "進捗"; vertical-alignment: center; }
-                ProgressIndicator {
-                    progress: root.tx-progress;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: "テンプレ更新";
-                    enabled: !root.tx-running;
-                    width: 130px;
-                    clicked => { root.tx-template-reload(); }
-                }
             }
 
             // ---- 送信画像(650x520)。点線の枠をドラッグして文字の位置を決める
             tx-pic := PictureView {
                 x: 982px;
-                y: 82px;
+                y: 92px;
                 width: 650px;
                 height: 520px;
                 source: root.tx-picture;
             }
             // マウス位置 → 画像バッファの画素座標(余白を戻す)
-            TouchArea {
+            ContextMenuArea {
                 x: tx-pic.x;
                 y: tx-pic.y;
                 width: tx-pic.width;
                 height: tx-pic.height;
-                enabled: !root.tx-running;
-                mouse-cursor: MouseCursor.move;
-                pointer-event(e) => {
-                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                        root.tx-mouse-down((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
-                    } else if (e.kind == PointerEventKind.up) {
-                        root.tx-mouse-up();
-                    }
+                enabled: root.tx-in-index == 0;
+                Menu {
+                    MenuItem { title: "テキスト込みでPNGで保存"; activated => { root.tx-picture-save(); } }
                 }
-                moved => {
-                    root.tx-mouse-move((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
+            TouchArea {
+                    enabled: !root.tx-running;
+                    mouse-cursor: MouseCursor.move;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            root.tx-mouse-down((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
+                        } else if (e.kind == PointerEventKind.up) {
+                            root.tx-mouse-up();
+                        }
+                    }
+                    moved => {
+                        root.tx-mouse-move((self.mouse-x - tx-pic.off-x) / 1px, (self.mouse-y - tx-pic.off-y) / 1px);
+                    }
                 }
             }
             // ---- 送信中のライン: 画像の左右の三角形(頂点が、いま送っているラインの高さを指す)+ 画像上の白い横線
@@ -927,31 +1196,31 @@ export component MainWindow inherits Window {
                 stroke-width: 1.5px;
             }
 
-            // ---- 画像に植え込む文字(左上・右上・左下・右下)
+            // ---- 画像に植え込む文字(テキスト1〜4)
             TextBlock {
-                x: 982px; y: 604px; title: "左上"; fonts: root.tx-fonts; history: root.tx-hist-0; locked: root.tx-running;
-                text <=> root.tx-text-0; font-index <=> root.tx-font-0; size <=> root.tx-size-0;
+                x: 982px; y: 624px; title: "テキスト1"; fonts: root.tx-fonts; colors: root.tx-colors; history: root.tx-hist-0; locked: root.tx-running;
+                text <=> root.tx-text-0; font-index <=> root.tx-font-0; size <=> root.tx-size-0; color-index <=> root.tx-color-0; bold <=> root.tx-bold-0; italic <=> root.tx-italic-0;
                 edited-any => { root.tx-fields-changed(); }
             }
             TextBlock {
-                x: 1312px; y: 604px; title: "右上"; fonts: root.tx-fonts; history: root.tx-hist-1; locked: root.tx-running;
-                text <=> root.tx-text-1; font-index <=> root.tx-font-1; size <=> root.tx-size-1;
+                x: 1312px; y: 624px; title: "テキスト2"; fonts: root.tx-fonts; colors: root.tx-colors; history: root.tx-hist-1; locked: root.tx-running;
+                text <=> root.tx-text-1; font-index <=> root.tx-font-1; size <=> root.tx-size-1; color-index <=> root.tx-color-1; bold <=> root.tx-bold-1; italic <=> root.tx-italic-1;
                 edited-any => { root.tx-fields-changed(); }
             }
             TextBlock {
-                x: 982px; y: 710px; title: "左下"; fonts: root.tx-fonts; history: root.tx-hist-2; locked: root.tx-running;
-                text <=> root.tx-text-2; font-index <=> root.tx-font-2; size <=> root.tx-size-2;
+                x: 982px; y: 730px; title: "テキスト3"; fonts: root.tx-fonts; colors: root.tx-colors; history: root.tx-hist-2; locked: root.tx-running;
+                text <=> root.tx-text-2; font-index <=> root.tx-font-2; size <=> root.tx-size-2; color-index <=> root.tx-color-2; bold <=> root.tx-bold-2; italic <=> root.tx-italic-2;
                 edited-any => { root.tx-fields-changed(); }
             }
             TextBlock {
-                x: 1312px; y: 710px; title: "右下"; fonts: root.tx-fonts; history: root.tx-hist-3; locked: root.tx-running;
-                text <=> root.tx-text-3; font-index <=> root.tx-font-3; size <=> root.tx-size-3;
+                x: 1312px; y: 730px; title: "テキスト4"; fonts: root.tx-fonts; colors: root.tx-colors; history: root.tx-hist-3; locked: root.tx-running;
+                text <=> root.tx-text-3; font-index <=> root.tx-font-3; size <=> root.tx-size-3; color-index <=> root.tx-color-3; bold <=> root.tx-bold-3; italic <=> root.tx-italic-3;
                 edited-any => { root.tx-fields-changed(); }
             }
 
             Text {
                 x: 982px;
-                y: 816px;
+                y: 836px;
                 width: 650px;
                 height: 16px;
                 text: "点線の枠をドラッグして文字の位置を調整 / 白い横線と左右の三角形 = いま送信しているライン";
@@ -960,31 +1229,34 @@ export component MainWindow inherits Window {
                 wrap: word-wrap;
             }
 
-            // ---- PTT(CI-V)
+            // ---- PTT(USB制御)
             HorizontalLayout {
                 x: 982px;
-                y: 834px;
+                y: 854px;
                 width: 670px;
                 height: 36px;
                 spacing: 8px;
                 Text { text: "PTT"; vertical-alignment: center; }
                 ComboBox {
-                    model: ["なし(手動)", "CI-V"];
+                    model: ["なし(手動)", "USB制御"];
                     current-index <=> root.tx-ptt-index;
+                    selected => { root.prefs-changed(5); }
                     enabled: !root.tx-running;
                     width: 140px;
                 }
                 if root.tx-ptt-index == 1 && root.tx-out-index == 0: HorizontalLayout {
                     spacing: 8px;
                     ComboBox {
-                        model: ["IC-7300 (CI-V 94h)", "IC-705 (CI-V A4h)"];
+                        model: root.ptt-radios;
                         current-index <=> root.tx-radio-index;
+                        selected => { root.prefs-changed(7); }
                         enabled: !root.tx-running;
                         width: 220px;
                     }
                     ComboBox {
                         model: root.com-ports;
                         current-index <=> root.tx-com-index;
+                        selected => { root.prefs-changed(6); }
                         enabled: !root.tx-running;
                         width: 140px;
                     }
@@ -999,18 +1271,19 @@ export component MainWindow inherits Window {
             }
             if root.tx-ptt-index == 1 && root.tx-out-index == 0: HorizontalLayout {
                 x: 982px;
-                y: 872px;
+                y: 892px;
                 width: 670px;
                 height: 36px;
                 spacing: 8px;
                 ComboBox {
-                    model: ["115200 bps", "57600 bps", "38400 bps", "19200 bps", "9600 bps"];
+                    model: ["115200 bps", "57600 bps", "38400 bps", "19200 bps", "9600 bps", "4800 bps"];
                     current-index <=> root.tx-baud-index;
+                    selected => { root.prefs-changed(5); }
                     enabled: !root.tx-running;
                     width: 150px;
                 }
                 Button {
-                    text: "CI-V 接続テスト(周波数を読む)";
+                    text: "接続テスト(周波数を読む)";
                     enabled: !root.tx-running;
                     width: 310px;
                     clicked => { root.tx-ptt-test(); }
@@ -1019,27 +1292,39 @@ export component MainWindow inherits Window {
             }
             Text {
                 x: 982px;
-                y: 912px;
+                y: 932px;
                 width: 650px;
-                height: 56px;
+                height: 36px;
                 text: root.tx-status;
                 wrap: word-wrap;
             }
-
-            // ---- 送信の出力レベル(スライダー)とモニター出力(オン/オフ)。送信中でも変えられる
+            // モニターの状態。「送信中: 行 / 秒」の表示とは独立して、モニター出力の上に常時出す
             Text {
                 x: 982px;
-                y: 976px;
-                width: 150px;
-                height: 24px;
-                text: "出力レベル " + Math.round(root.tx-level * 100) + " %";
+                y: 970px;
+                width: 650px;
+                height: 22px;
+                text: !root.tx-monitor ? "モニター: オフ" : (root.tx-mon-note != "" ? "モニター: " + root.tx-mon-note : "モニター: " + root.tx-mon-devs[root.tx-mon-index] + " に出力します(送信中に鳴ります)");
+                font-size: 13.2px;
+                color: root.tx-monitor && root.tx-mon-warn ? #c05000 : #404040;
+                vertical-alignment: center;
+                overflow: TextOverflow.elide;
+            }
+
+            // ---- 送信の出力レベル(スライダー)。出力デバイス選択の右。送信中でも変えられる
+            Text {
+                x: 1642px;
+                y: 42px;
+                width: 76px;
+                height: 36px;
+                text: "出力 " + Math.round(root.tx-level * 100) + "%";
                 font-size: 13px;
                 vertical-alignment: center;
             }
             Slider {
-                x: 1138px;
-                y: 979px;
-                width: 280px;
+                x: 1722px;
+                y: 51px;
+                width: 138px;
                 height: 18px;
                 minimum: 0;
                 maximum: 1;
@@ -1047,45 +1332,220 @@ export component MainWindow inherits Window {
                 changed(v) => { root.tx-live-changed(false); }
                 released(v) => { root.tx-live-changed(true); }
             }
+            // ---- モニター出力(オン/オフ)と、モニターのデバイス。同じ行(スイッチが左)
             Switch {
-                x: 1440px;
-                y: 973px;
-                width: 200px;
+                x: 982px;
+                y: 996px;
+                width: 180px;
                 height: 30px;
                 text: "モニター出力";
                 checked <=> root.tx-monitor;
                 toggled => { root.tx-live-changed(true); }
             }
+            ComboBox {
+                x: 1170px;
+                y: 996px;
+                width: 262px;
+                height: 30px;
+                model: root.tx-mon-devs;
+                current-index <=> root.tx-mon-index;
+                selected => { root.prefs-changed(4); }
+            }
 
-            // ---- 送信するテンプレート画像(送信画像の右上から、上から順)。クリックで送信画像にする
-            Text { x: 1668px; y: 88px; width: 192px; text: "設定メニューで指定したフォルダの画像が、ここに並びます。クリックで送信画像にします"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.templates.length == 0; }
+            // ---- モニターの音量(送信の出力レベルとは独立)。送信中でも変えられる
+            Text {
+                x: 1440px;
+                y: 996px;
+                width: 76px;
+                height: 30px;
+                text: "音量 " + Math.round(root.tx-mon-level * 100) + "%";
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Slider {
+                x: 1520px;
+                y: 1002px;
+                width: 112px;
+                height: 18px;
+                minimum: 0;
+                maximum: 1;
+                value <=> root.tx-mon-level;
+                changed(v) => { root.tx-live-changed(false); }
+                released(v) => { root.tx-live-changed(true); }
+            }
+
+            // ---- テンプレート(送信画像の右)。上の「画像」「テキスト」で切り替える。押すとフォルダを読み直す
+            Button {
+                x: 1668px;
+                y: 92px;
+                width: 96px;
+                height: 32px;
+                text: "画像";
+                primary: root.tx-tpl-mode == 0;
+                clicked => { root.tx-tpl-mode-set(0); }
+            }
+            Button {
+                x: 1764px;
+                y: 92px;
+                width: 96px;
+                height: 32px;
+                text: "テキスト";
+                primary: root.tx-tpl-mode == 1;
+                clicked => { root.tx-tpl-mode-set(1); }
+            }
+            if root.tx-tpl-mode == 1: Button {
+                x: 1668px;
+                y: 128px;
+                width: 192px;
+                height: 30px;
+                text: "いまの4つを保存";
+                enabled: !root.tx-running;
+                clicked => { root.tx-textset-save(); }
+            }
+            Text { x: 1668px; y: 134px; width: 192px; text: "設定メニューで指定したフォルダの画像が、ここに並びます。クリックで送信画像にします"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.tx-tpl-mode == 0 && root.templates.length == 0; }
+            Text { x: 1668px; y: 170px; width: 192px; text: "保存した4つのテキストが、ここに並びます。クリックで送信画像に表示します"; font-size: 13.2px; color: #909090; wrap: word-wrap; visible: root.tx-tpl-mode == 1 && root.text-templates.length == 0; }
             ScrollView {
                 x: 1662px;
-                y: 82px;
+                y: root.tx-tpl-mode == 1 ? 162px : 128px;
                 width: 226px;
-                height: root.full-h - 82px - 8px;
+                height: root.full-h - self.y - 8px;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
                 VerticalLayout {
                     width: 202px;
                     spacing: 8px;
                     alignment: LayoutAlignment.start;
-                    for t[i] in root.templates: Rectangle {
-                        width: 202px;
-                        height: 162px;
-                        background: #181818;
-                        border-width: 1px;
-                        border-color: #000000;
-                        Image {
-                            x: 1px;
-                            y: 1px;
-                            width: 200px;
-                            height: 160px;
-                            source: t;
+                    if root.tx-tpl-mode == 0: VerticalLayout {
+                        spacing: 8px;
+                        for t[i] in root.templates: Rectangle {
+                            width: 202px;
+                            height: 162px;
+                            background: #181818;
+                            border-width: 1px;
+                            border-color: #000000;
+                            Image {
+                                x: 1px;
+                                y: 1px;
+                                width: 200px;
+                                height: 160px;
+                                source: t;
+                            }
+                            TouchArea {
+                                property <length> y0;
+                                property <bool> dragged;
+                                mouse-cursor: MouseCursor.pointer;
+                                pointer-event(e) => {
+                                    if (e.button == PointerEventButton.left) {
+                                        if (e.kind == PointerEventKind.down) {
+                                            self.y0 = self.mouse-y;
+                                            self.dragged = false;
+                                        } else if (e.kind == PointerEventKind.up && self.dragged) {
+                                            root.tx-drag-active = false;
+                                            root.tx-tpl-move(i, root.tx-drag-to);
+                                        }
+                                    }
+                                }
+                                moved => {
+                                    if (self.pressed && abs((self.mouse-y - self.y0) / 1px) > 8) {
+                                        self.dragged = true;
+                                        root.tx-drag-active = true;
+                                        root.tx-drag-from = i;
+                                        root.tx-drag-to = Math.clamp(i + Math.round((self.mouse-y - self.y0) / 170px), 0, root.templates.length - 1);
+                                    }
+                                }
+                                clicked => {
+                                    if (!self.dragged && !root.tx-running) {
+                                        root.tx-template-pick(i);
+                                    }
+                                }
+                            }
+                            // 並べ替えのドラッグ中: 移す先に、橙の線
+                            if root.tx-drag-active && root.tx-drag-to == i && root.tx-drag-from != i: Rectangle {
+                                x: 0px;
+                                y: root.tx-drag-from > i ? -6px : 164px;
+                                width: parent.width;
+                                height: 4px;
+                                background: #ff8800;
+                            }
+                            if root.tx-drag-active && root.tx-drag-from == i: Rectangle {
+                                background: #ffffff40;
+                            }
                         }
-                        TouchArea {
-                            enabled: !root.tx-running;
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.tx-template-pick(i); }
+                    }
+                    if root.tx-tpl-mode == 1: VerticalLayout {
+                        spacing: 8px;
+                        for t[i] in root.text-templates: Rectangle {
+                            width: 202px;
+                            height: 182px;
+                            // プレビューの背景は黒。その下のファイル名は、背景なし(ウィンドウの白)
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 202px;
+                                height: 162px;
+                                background: #000000;
+                                Image {
+                                    x: 1px;
+                                    y: 1px;
+                                    width: 200px;
+                                    height: 160px;
+                                    source: t.preview;
+                                }
+                                TouchArea {
+                                    property <length> y0;
+                                    property <bool> dragged;
+                                    mouse-cursor: MouseCursor.pointer;
+                                    pointer-event(e) => {
+                                        if (e.button == PointerEventButton.left) {
+                                            if (e.kind == PointerEventKind.down) {
+                                                self.y0 = self.mouse-y;
+                                                self.dragged = false;
+                                            } else if (e.kind == PointerEventKind.up && self.dragged) {
+                                                root.tx-drag-active = false;
+                                                root.tx-tpl-move(i, root.tx-drag-to);
+                                            }
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed && abs((self.mouse-y - self.y0) / 1px) > 8) {
+                                            self.dragged = true;
+                                            root.tx-drag-active = true;
+                                            root.tx-drag-from = i;
+                                            root.tx-drag-to = Math.clamp(i + Math.round((self.mouse-y - self.y0) / 190px), 0, root.text-templates.length - 1);
+                                        }
+                                    }
+                                    clicked => {
+                                        if (!self.dragged && !root.tx-running) {
+                                            root.tx-textset-pick(i);
+                                        }
+                                    }
+                                }
+                                if root.tx-drag-active && root.tx-drag-to == i && root.tx-drag-from != i: Rectangle {
+                                    x: 0px;
+                                    y: root.tx-drag-from > i ? -6px : 164px;
+                                    width: parent.width;
+                                    height: 4px;
+                                    background: #ff8800;
+                                }
+                                if root.tx-drag-active && root.tx-drag-from == i: Rectangle {
+                                    background: #ffffff40;
+                                }
+                                ContextMenuArea {
+                                    Menu {
+                                        MenuItem { title: "削除"; activated => { root.tx-textset-delete(i); } }
+                                    }
+                                }
+                            }
+                            Text {
+                                x: 2px;
+                                y: 164px;
+                                width: parent.width - 4px;
+                                height: 16px;
+                                text: t.label;
+                                font-size: 12px;
+                                color: #202020;
+                                vertical-alignment: center;
+                                overflow: TextOverflow.elide;
+                            }
                         }
                     }
                 }
@@ -1099,23 +1559,43 @@ export component MainWindow inherits Window {
         x: 6px;
         y: root.mb;
         width: min(620px, root.width - 12px);
-        height: 266px;
+        height: 365px;
+        // 秒数を変えても閉じないように、外側を押したときだけ閉じる(項目は、押したら閉じる)
+        close-policy: PopupClosePolicy.close-on-click-outside;
         Rectangle {
             background: #f6f6f6;
             border-width: 1px;
             border-color: #808080;
             VerticalLayout {
                 padding: 4px;
-                MenuEntry { title: "受信画像の保存フォルダ..."; clicked => { root.set-save-dir(); } }
+                MenuEntry { title: "受信画像の保存フォルダ..."; clicked => { root.set-save-dir(); settings-popup.close(); } }
                 MenuEntry { title: "現在: " + root.save-dir; enabled: false; }
-                MenuEntry { title: "テンプレート画像のフォルダ..."; clicked => { root.set-template-dir(); } }
+                MenuEntry { title: "テンプレート画像のフォルダ..."; clicked => { root.set-template-dir(); settings-popup.close(); } }
                 MenuEntry { title: "現在: " + root.template-dir; enabled: false; }
                 MenuLine {}
-                MenuEntry { mark: root.save-format == "jpg" ? 1 : 2; title: "保存形式: JPEG (.jpg)"; clicked => { root.set-save-format("jpg"); } }
-                MenuEntry { mark: root.save-format == "png" ? 1 : 2; title: "保存形式: PNG (.png)"; clicked => { root.set-save-format("png"); } }
+                MenuEntry { mark: root.save-format == "jpg" ? 1 : 2; title: "保存形式: JPEG (.jpg)"; clicked => { root.set-save-format("jpg"); settings-popup.close(); } }
+                MenuEntry { mark: root.save-format == "png" ? 1 : 2; title: "保存形式: PNG (.png)"; clicked => { root.set-save-format("png"); settings-popup.close(); } }
                 MenuLine {}
-                MenuEntry { mark: root.denoise ? 3 : 4; title: "ノイズ低減(弱い信号の画像に、保存のときにかける)"; clicked => { root.toggle-denoise(); } }
-                MenuEntry { mark: root.save-audio ? 3 : 4; title: "受信した音声(wav)を保存する"; clicked => { root.set-save-audio(!root.save-audio); } }
+                MenuEntry { mark: root.denoise ? 3 : 4; title: "ノイズ低減(弱い信号の画像に、保存のときにかける)"; clicked => { root.toggle-denoise(); settings-popup.close(); } }
+                MenuEntry { mark: root.save-audio ? 3 : 4; title: "受信した音声(wav)を保存する"; clicked => { root.set-save-audio(!root.save-audio); settings-popup.close(); } }
+                MenuLine {}
+                MenuEntry { title: "受信を中断する条件"; enabled: false; }
+                MenuEntry { mark: root.abort-other ? 3 : 4; title: "途中のリーダー受信・明らかに違うモードの受信"; clicked => { root.abort-other = !root.abort-other; root.abort-changed(); } }
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+                    MenuEntry { mark: root.abort-sync ? 3 : 4; title: "同期信号の連続途絶"; width: 230px; clicked => { root.abort-sync = !root.abort-sync; root.abort-changed(); } }
+                    SizeSpin {
+                        value <=> root.abort-sync-secs;
+                        minimum: 1;
+                        maximum: 120;
+                        enabled: root.abort-sync;
+                        width: 90px;
+                        edited => { root.abort-changed(); }
+                    }
+                    Text { text: "秒"; color: #202020; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
             }
         }
     }

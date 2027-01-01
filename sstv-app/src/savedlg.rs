@@ -1,6 +1,6 @@
 //! 受信が終わった画像の「ファイル名入力窓」。
 //! 受信完了(または途中終了)のたびに窓を出し、名前を入力して保存する。
-//! AUTO_SAVE_SECS 秒のあいだ何も入力がなければ、自動の名前(NOCALL_モード名)で保存する。
+//! AUTO_SAVE_SECS 秒のあいだ何も入力がなければ、自動の名前(Callsign_モード名)で保存する。
 //! 続けて受信が終わったときは、待ち行列に並べて1枚ずつ出す。
 
 use std::cell::RefCell;
@@ -25,6 +25,8 @@ pub struct Pending {
     pub h: usize,
     pub mode_name: &'static str,
     pub partial: bool,
+    /// 右クリックの「保存」(受信完了ではない)
+    pub manual: bool,
     pub when: DateTime<Local>,
     pub settings: Settings,
     pub thumb: SharedPixelBuffer<Rgb8Pixel>,
@@ -37,9 +39,19 @@ thread_local! {
     static QUEUE: RefCell<VecDeque<Pending>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// 自動の名前(拡張子なし): NOCALL_モード名、途中までなら _partial 付き。同名があれば保存時に _2, _3 …
+/// 名前の末尾にモードの略称を付ける(入力した名前にすでに付いていれば、そのまま)
+pub fn with_mode(stem: &str, mode_name: &str) -> String {
+    let token = history::mode_token(mode_name);
+    if token.is_empty() || stem.split('_').skip(1).any(|p| p.eq_ignore_ascii_case(&token)) {
+        stem.to_string()
+    } else {
+        format!("{stem}_{token}")
+    }
+}
+
+/// 自動の名前(拡張子なし): Callsign_モード略称、途中までなら _partial 付き。同名があれば保存時に _2, _3 …
 pub fn default_stem(mode_name: &str, partial: bool) -> String {
-    format!("NOCALL_{}{}", history::mode_token(mode_name), if partial { "_partial" } else { "" })
+    format!("{}{}", with_mode("Callsign", mode_name), if partial { "_partial" } else { "" })
 }
 
 /// 入力された名前を、ファイル名(拡張子なし)に直す。使えない文字は除き、.jpg/.png は取る。空なら None
@@ -108,7 +120,7 @@ pub fn commit(ui: &MainWindow, typed: &str) {
         show_next(ui);
         return;
     };
-    let stem = typed_stem(typed).unwrap_or_else(|| default_stem(p.mode_name, p.partial));
+    let stem = typed_stem(typed).map_or_else(|| default_stem(p.mode_name, p.partial), |s| with_mode(&s, p.mode_name));
     let weak = ui.as_weak();
     std::thread::spawn(move || save_image(p, stem, weak));
     show_next(ui);
@@ -126,7 +138,7 @@ pub fn write_wav(path: &std::path::Path, samples: &[f32], fs: u32) -> Result<(),
 
 /// 画像をファイルに書き、履歴の先頭に加える(別スレッド)
 fn save_image(p: Pending, stem: String, ui: slint::Weak<MainWindow>) {
-    let Pending { rgb, w, h, mode_name, partial, when, settings, thumb, wav } = p;
+    let Pending { rgb, w, h, mode_name, partial, manual, when, settings, thumb, wav } = p;
     let dir = PathBuf::from(&settings.save_dir);
     let ext = settings.ext();
     let saved = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
@@ -162,7 +174,7 @@ fn save_image(p: Pending, stem: String, ui: slint::Weak<MainWindow>) {
     let msg = match &saved {
         Ok(path) => format!(
             "{}: {} → {}{}",
-            if partial { "受信中断(途中まで)" } else { "受信完了" },
+            if manual { "保存しました" } else if partial { "受信中断(途中まで)" } else { "受信完了" },
             mode_name,
             path.display(),
             wav_note
@@ -198,8 +210,11 @@ mod tests {
 
     #[test]
     fn default_name_keeps_the_old_scheme() {
-        assert_eq!(default_stem("Martin 1", false), "NOCALL_Martin1");
-        assert_eq!(default_stem("Scottie DX", true), "NOCALL_ScottieDX_partial");
+        assert_eq!(default_stem("Martin 1", false), "Callsign_M1");
+        assert_eq!(default_stem("Scottie DX", true), "Callsign_SDX_partial");
+        assert_eq!(default_stem("", false), "Callsign");
+        assert_eq!(with_mode("JA1ABC", "Martin 2"), "JA1ABC_M2");
+        assert_eq!(with_mode("JA1ABC_M2", "Martin 2"), "JA1ABC_M2");
     }
 
     #[test]

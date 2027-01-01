@@ -188,10 +188,23 @@ fn capture(
     stream.play().map_err(|e| e.to_string())?;
 
     let mut sess = Session::new(fs as f32, ui.clone(), stop.clone(), mode.clone(), format!("{fs} Hz / {ch}ch / {label}"));
+    // 最後に音声が届いた(または無音で埋めた)時刻
+    let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(buf) => sess.feed(&buf),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(buf) => {
+                sess.feed(&buf);
+                last = Instant::now();
+            }
+            // PC再生音は、再生が止まると何も届かない。受信中にそうなったら、経過した時間ぶんの無音を渡して、
+            // 途絶の秒数が進むようにする
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let gap = last.elapsed();
+                if gap >= Duration::from_millis(500) && sess.is_receiving() {
+                    last = Instant::now();
+                    sess.feed(&vec![0.0; (gap.as_secs_f64() * fs as f64) as usize]);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }

@@ -25,21 +25,25 @@ pub struct HistEntry {
 }
 
 impl HistEntry {
-    /// 画像の下に出す文字: 日時 モード コールサイン
-    pub fn caption(&self) -> String {
-        format!("{} {} {}", self.when, self.mode, self.callsign)
+    /// 画像の下の2行目に出すファイル名(1行目は when)
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
     }
 }
 
-/// ファイル名に使うモード名(空白なし): Martin1、ScottieDX、PD120 …
+/// ファイル名に使うモードの略称: M1、M2、S1、S2、SDX、R36、R72、PD120、PD180
 pub fn mode_token(name: &str) -> String {
-    name.replace(' ', "")
+    match name.split_once(' ') {
+        Some((family @ ("Martin" | "Scottie" | "Robot"), n)) => format!("{}{n}", &family[..1]),
+        _ => name.replace(' ', ""),
+    }
 }
 
 fn mode_display(token: &str) -> String {
     Mode::ALL
         .iter()
-        .find(|m| mode_token(m.name()) == token)
+        // 以前の名前(Martin1 など)のファイルも読めるようにする
+        .find(|m| mode_token(m.name()) == token || m.name().replace(' ', "") == token)
         .map(|m| m.name().to_string())
         .unwrap_or_else(|| token.to_string())
 }
@@ -142,7 +146,7 @@ fn with_model<R>(ui: &MainWindow, f: impl FnOnce(&VecModel<HistItem>) -> R) -> O
 }
 
 fn item(entry: &HistEntry, thumb: SharedPixelBuffer<Rgb8Pixel>) -> HistItem {
-    HistItem { image: slint::Image::from_rgb8(thumb), caption: entry.caption().into() }
+    HistItem { image: slint::Image::from_rgb8(thumb), when: entry.when.as_str().into(), name: entry.file_name().into() }
 }
 
 pub fn replace_all(ui: &MainWindow, items: Vec<(HistEntry, SharedPixelBuffer<Rgb8Pixel>)>) {
@@ -222,7 +226,7 @@ pub fn rename(ui: &MainWindow, i: usize, new_stem: &str) -> Result<(), String> {
     });
     with_model(ui, |m| {
         if let Some(mut row) = m.row_data(i) {
-            row.caption = e.caption().into();
+            row.name = e.file_name().into();
             m.set_row_data(i, row);
         }
     });
@@ -235,7 +239,10 @@ mod tests {
 
     #[test]
     fn mode_names_in_files() {
-        assert_eq!(mode_token("Scottie DX"), "ScottieDX");
+        assert_eq!(mode_token("Martin 2"), "M2");
+        assert_eq!(mode_token("Scottie DX"), "SDX");
+        assert_eq!(mode_token("Robot 36"), "R36");
+        assert_eq!(parse_stem("JA0XXX_M2"), ("JA0XXX".into(), "Martin 2".into()));
         assert_eq!(mode_token("PD 120"), "PD120");
         assert_eq!(parse_stem("JA0XXX_Martin1"), ("JA0XXX".into(), "Martin 1".into()));
         assert_eq!(parse_stem("JA0XXX_ScottieDX_2"), ("JA0XXX".into(), "Scottie DX".into()));
@@ -284,8 +291,8 @@ mod tests {
     }
 
     #[test]
-    fn caption_format() {
+    fn caption_lines() {
         let e = HistEntry { path: "x.jpg".into(), when: "2026/12/15 14:32".into(), mode: "Martin 1".into(), callsign: "JA0XXX".into() };
-        assert_eq!(e.caption(), "2026/12/15 14:32 Martin 1 JA0XXX");
+        assert_eq!((e.when.as_str(), e.file_name().as_str()), ("2026/12/15 14:32", "x.jpg"));
     }
 }

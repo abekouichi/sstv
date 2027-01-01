@@ -60,16 +60,49 @@ pub struct Settings {
     pub denoise: bool,
     /// 受信した音声を、画像と同じ名前のwavで保存するか
     pub save_audio: bool,
+    /// 受信の中断: 途中のリーダー受信や、明らかに違うモードの受信
+    pub abort_other: bool,
+    /// 受信の中断: 同期信号の連続途絶と、その秒数
+    pub abort_sync: bool,
+    pub abort_sync_secs: u32,
     /// 受信の入力レベル(スライダーの位置 0..1。0.5 = 0 dB、±20 dB)
     pub rx_level: f32,
     /// 送信の出力レベル(0..1 = 0〜100%)
     pub tx_level: f32,
+    /// モニターの音量(0..1)。送信の出力レベルとは別。未保存(None)のときは、出力レベルと同じ
+    pub monitor_level: Option<f32>,
+    /// 受信の入力元(0=WAV 1=ライン入力 2=PC再生音 3=URL)とモード(0=Auto)
+    pub rx_source: i32,
+    pub rx_mode: i32,
+    /// ライン入力、PC再生音で選んだデバイスの名前。空 = 標準
+    pub rx_device: String,
+    pub rx_loop_device: String,
+    /// 送信の入力(0=画像 1=WAV)、モード、出力先(0=LINEアウト 1=WAV)、出力デバイスの名前
+    pub tx_source: i32,
+    pub tx_mode: i32,
+    pub tx_output: i32,
+    pub tx_device: String,
+    /// PTT(0=なし 1=USB制御)、機種名、COMポート名、ボーレート
+    pub ptt_mode: i32,
+    pub ptt_radio: String,
+    pub ptt_port: String,
+    pub ptt_baud: u32,
     /// 送信中に、パソコンの標準の出力デバイスでも音を出す(モニター)
     pub tx_monitor: bool,
+    /// モニターを鳴らす出力デバイスの名前。空 = パソコンの標準の出力デバイス
+    pub tx_monitor_dev: String,
     /// 画像に植え込む文字(左上・右上・左下・右下)のフォント名。空 = 既定
     pub text_fonts: Vec<String>,
     /// 同上の文字の大きさ(256ラインの画像での大きさ。モードの高さに合わせて換算する)
     pub text_sizes: Vec<f32>,
+    /// 同上の文字の色(RGB)
+    pub text_colors: Vec<[u8; 3]>,
+    /// 同上の強調(太字)・斜体
+    pub text_bold: Vec<bool>,
+    pub text_italic: Vec<bool>,
+    /// テンプレート一覧の表示順(ファイル名)。画像とテキスト。ドラッグで変える
+    pub tpl_order_images: Vec<String>,
+    pub tpl_order_texts: Vec<String>,
     /// ノイズ対策(DC除去・LMS・VISソフト判定・信頼度PLL)の設定。グラフ下部のパネルで変える
     pub dsp: DspSettings,
 }
@@ -83,17 +116,47 @@ impl Default for Settings {
             text_history: vec![Vec::new(); 4],
             denoise: true,
             save_audio: true,
+            abort_other: true,
+            abort_sync: true,
+            abort_sync_secs: 10,
             rx_level: 0.5,
             tx_level: 1.0,
+            monitor_level: None,
+            rx_source: 1,
+            rx_mode: 0,
+            rx_device: String::new(),
+            rx_loop_device: String::new(),
+            tx_source: 0,
+            tx_mode: 0,
+            tx_output: 0,
+            tx_device: String::new(),
+            ptt_mode: 0,
+            ptt_radio: String::new(),
+            ptt_port: String::new(),
+            ptt_baud: 115_200,
             tx_monitor: false,
+            tx_monitor_dev: String::new(),
             text_fonts: Vec::new(),
             text_sizes: Vec::new(),
+            text_colors: Vec::new(),
+            text_bold: Vec::new(),
+            text_italic: Vec::new(),
+            tpl_order_images: Vec::new(),
+            tpl_order_texts: Vec::new(),
             dsp: DspSettings::default(),
         }
     }
 }
 
 impl Settings {
+    /// デコーダに渡す中断の条件
+    pub fn abort_rules(&self) -> sstv_core::AbortRules {
+        sstv_core::AbortRules {
+            other_signal: self.abort_other,
+            sync_loss_s: self.abort_sync.then(|| self.abort_sync_secs.clamp(1, 120) as f32),
+        }
+    }
+
     /// 保存するファイルの拡張子(jpg / png)
     pub fn ext(&self) -> &'static str {
         if self.image_format.eq_ignore_ascii_case("png") {

@@ -8,19 +8,46 @@ use crate::textov::{self, Fonts};
 use crate::view;
 
 
+/// 文字の大きさの初期値(256ラインの画像で)
+pub const DEFAULT_SIZE: f32 = 50.0;
+
+/// 色の選択肢(名前, 色)
+pub const COLORS: [(&str, [u8; 3]); 10] = [
+    ("白", [255, 255, 255]),
+    ("黒", [0, 0, 0]),
+    ("赤", [255, 40, 40]),
+    ("橙", [255, 150, 0]),
+    ("黄", [255, 230, 0]),
+    ("緑", [40, 220, 60]),
+    ("水色", [60, 220, 255]),
+    ("青", [50, 90, 255]),
+    ("紫", [180, 80, 255]),
+    ("桃", [255, 130, 200]),
+];
+
+/// 色の選択肢の番号(一覧にない色は 0 = 白)
+pub fn color_index(c: [u8; 3]) -> usize {
+    COLORS.iter().position(|(_, v)| *v == c).unwrap_or(0)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub text: String,
     pub font: String,
     /// 文字の大きさ[px](画像上)
     pub size: f32,
+    /// 文字の色
+    pub color: [u8; 3],
+    /// 強調(太字)
+    pub bold: bool,
+    pub italic: bool,
     /// 枠の左上(画像に対する割合)。None = 隅に自動配置
     pub pos: Option<(f32, f32)>,
 }
 
 impl Default for Item {
     fn default() -> Self {
-        Self { text: String::new(), font: String::new(), size: 24.0, pos: None }
+        Self { text: String::new(), font: String::new(), size: DEFAULT_SIZE, color: [255, 255, 255], bold: false, italic: false, pos: None }
     }
 }
 
@@ -46,8 +73,9 @@ pub fn boxes(fonts: &mut Fonts, items: &[Item; 4], w: usize, h: usize) -> [Rect;
         let it = &items[i];
         let (tw, th) = if it.text.is_empty() {
             (it.size * 3.0, it.size)
-        } else if let Some(f) = fonts.get(&it.font) {
-            textov::measure(&f, &it.text, it.size)
+        } else if let Some(f) = fonts.get_face(&it.font, it.bold, it.italic) {
+            let (mw, mh) = textov::measure(&f.font, &it.text, it.size);
+            (mw + textov::extra_width(it.size, f.synth_bold, f.synth_italic), mh)
         } else {
             (it.size * 0.6 * it.text.chars().count() as f32, it.size)
         };
@@ -70,8 +98,8 @@ pub fn draw_items(fonts: &mut Fonts, rgb: &mut [u8], w: usize, h: usize, items: 
         if items[i].text.is_empty() {
             continue;
         }
-        if let Some(f) = fonts.get(&items[i].font) {
-            textov::draw(rgb, w, h, &f, &items[i].text, items[i].size, bx[i].x, bx[i].y);
+        if let Some(f) = fonts.get_face(&items[i].font, items[i].bold, items[i].italic) {
+            textov::draw(rgb, w, h, &f, &items[i].text, items[i].size, bx[i].x, bx[i].y, items[i].color);
         }
     }
 }
@@ -135,6 +163,19 @@ impl Editor {
         boxes(&mut self.fonts, &self.items, w, h)
     }
 
+    /// 保存してある4つのテキスト(セット)を、黒い背景に載せたときの見た目(一覧のプレビュー用)。
+    /// 背景は、送信画像の表示によらず、常に黒。w×h の枠に収まるサムネイル
+    pub fn preview_set(&mut self, set: &crate::textset::TextSet, tw: usize, th: usize) -> SharedPixelBuffer<Rgb8Pixel> {
+        let (w, h) = self.dims();
+        // 背景は、送信画像の表示によらず、常に黒
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut items = self.items.clone();
+        let fam: Vec<String> = self.fonts.families().to_vec();
+        crate::textset::apply(set, &mut items, h, &fam);
+        draw_items(&mut self.fonts, &mut rgb, w, h, &items);
+        view::thumb_buffer(&rgb, w, h, tw, th, 0)
+    }
+
     /// 送信する画像(元画像 + 文字)。点線の枠は含まない
     pub fn compose(&mut self) -> Vec<u8> {
         let (w, h) = self.dims();
@@ -163,6 +204,16 @@ impl Editor {
                     (((r.y + r.h) * kf) as i32).clamp(0, bhi - 1),
                 );
                 dotted_rect(bytes, bw, bh, rr, col);
+            }
+            // 各枠の左上に、「テキスト1」〜「テキスト4」を書く。点線の枠と同じ扱い(同じ色、縁取りなし、送信しない)
+            let fam = self.fonts.families().get(self.fonts.default_index()).cloned().unwrap_or_default();
+            if let Some(face) = self.fonts.get_face(&fam, false, false) {
+                for (i, r) in bx.iter().enumerate() {
+                    let x = ((r.x * k as f32) as i32).max(0) as f32 + 4.0;
+                    let y = ((r.y * k as f32) as i32).max(0) as f32 + 3.0;
+                    let col = if self.drag.is_some_and(|d| d.0 == i) { [255, 80, 255] } else { [255, 220, 0] };
+                    textov::draw_plain(bytes, bw, bh, &face, &format!("テキスト{}", i + 1), 24.0, x, y, col);
+                }
             }
         }
         buf
@@ -223,6 +274,115 @@ mod tests {
         assert!(b[2].x < 10.0 && b[2].y > h / 2.0); // 左下
         assert!(b[3].x > w / 2.0 && b[3].y > h / 2.0); // 右下
         assert!(b[3].x + b[3].w <= w && b[3].y + b[3].h <= h); // 画像の内側
+    }
+
+    fn ink(ed: &mut Editor) -> usize {
+        let bx = ed.boxes()[0];
+        let rgb = ed.compose();
+        let mut n = 0;
+        for y in bx.y.max(0.0) as usize..((bx.y + bx.h) as usize).min(ed.dims().1) {
+            for x in bx.x.max(0.0) as usize..((bx.x + bx.w) as usize).min(ed.dims().0) {
+                let o = (y * ed.dims().0 + x) * 3;
+                if rgb[o] > 200 && rgb[o + 1] > 200 && rgb[o + 2] > 200 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn bold_adds_ink_and_italic_changes_the_box() {
+        let Some(mut ed) = editor() else { return };
+        ed.items[0].text = "Hill".into();
+        ed.items[0].size = 60.0;
+        let (plain_ink, plain_w) = (ink(&mut ed), ed.boxes()[0].w);
+        ed.items[0].bold = true;
+        assert!(ink(&mut ed) > plain_ink, "強調で文字が太くなる");
+        ed.items[0].bold = false;
+        ed.items[0].italic = true;
+        let (it_ink, it_w) = (ink(&mut ed), ed.boxes()[0].w);
+        assert!(it_ink > 20);
+        // 斜体は、(実物でも擬似でも)文字の形が変わる
+        ed.items[0].italic = false;
+        let a = ed.compose();
+        ed.items[0].italic = true;
+        let b = ed.compose();
+        assert_ne!(a, b);
+        assert!(it_w >= plain_w - 1.0);
+    }
+
+    #[test]
+    fn preview_shows_the_set_with_its_color() {
+        let Some(mut ed) = editor() else { return };
+        let mut items: [Item; 4] = std::array::from_fn(|_| Item::default());
+        items[1].text = "PREVIEW".into();
+        items[1].size = 70.0;
+        items[1].color = [255, 40, 40];
+        let set = crate::textset::from_items(&items, ed.dims().1);
+        let buf = ed.preview_set(&set, 200, 160);
+        let px = buf.as_slice();
+        let red = px.iter().filter(|p| p.r > 230 && p.g < 90 && p.b < 90).count();
+        assert!(red > 20, "プレビューに赤い文字が出る red={red}");
+    }
+
+    #[test]
+    fn preview_background_is_black_whatever_the_main_image_is() {
+        let Some(mut ed) = editor() else { return };
+        ed.base = Some(vec![200; ed.dims().0 * ed.dims().1 * 3]); // 送信画像は明るい灰色
+        let set = crate::textset::from_items(&std::array::from_fn(|_| Item::default()), ed.dims().1);
+        let buf = ed.preview_set(&set, 200, 160);
+        assert!(buf.as_slice().iter().all(|p| p.r == 0 && p.g == 0 && p.b == 0), "文字がないなら、全部黒");
+    }
+
+    #[test]
+    fn frame_labels_text1_to_4_are_drawn_inside_the_frames() {
+        let Some(mut ed) = editor() else { return };
+        let with = ed.display(true, None);
+        let without = ed.display(false, None);
+        let k = view::scale_for(ed.mode);
+        let (w, _) = ed.dims();
+        let bw = w * k;
+        let b0 = ed.boxes()[0];
+        let (x0, y0) = ((b0.x * k as f32) as usize, (b0.y * k as f32) as usize);
+        let mut diff = 0;
+        for y in y0 + 3..y0 + 3 + 28 {
+            for x in x0 + 4..x0 + 4 + 120 {
+                if with.as_slice()[y * bw + x] != without.as_slice()[y * bw + x] {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 15, "枠の左上に名前が書かれる diff={diff}");
+    }
+
+    #[test]
+    fn default_size_is_50_and_color_is_white() {
+        let it = Item::default();
+        assert_eq!(it.size, 50.0);
+        assert_eq!(it.color, [255, 255, 255]);
+        assert_eq!(color_index([255, 40, 40]), 2);
+        assert_eq!(color_index([1, 2, 3]), 0);
+    }
+
+    #[test]
+    fn text_is_drawn_in_the_chosen_color() {
+        let Some(mut ed) = editor() else { return };
+        ed.items[0].text = "HI".into();
+        ed.items[0].size = 60.0;
+        ed.items[0].color = [255, 40, 40];
+        let bx = ed.boxes()[0];
+        let rgb = ed.compose();
+        let mut red = 0;
+        for y in bx.y as usize..(bx.y + bx.h) as usize {
+            for x in bx.x as usize..(bx.x + bx.w) as usize {
+                let o = (y * 320 + x) * 3;
+                if rgb[o] > 230 && rgb[o + 1] < 80 && rgb[o + 2] < 80 {
+                    red += 1;
+                }
+            }
+        }
+        assert!(red > 20, "red={red}");
     }
 
     #[test]
